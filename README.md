@@ -1,4 +1,4 @@
-# 6qVAEStrPred: a structure dictionary on top of ESM-2
+# qVAEStrPred: a structure dictionary on top of ESM-2
 
 Status (2026-12-14, evening): dataset built; qVAE trained on the full set and stopped at about 4 A
 all-atom RMSD on held-out proteins (target: under 1 A); **a recycling fine-tune of that model is
