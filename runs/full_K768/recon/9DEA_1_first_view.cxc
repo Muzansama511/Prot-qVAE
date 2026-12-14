@@ -1,0 +1,14 @@
+# ChimeraX view of 9DEA_1 with the first residue's frame aligned (no fitting):
+# true (blue) vs qVAE reconstruction (orange). Only atoms present in the true structure.
+close
+open /Users/deepshah/workspace/6qVAEStrPred/runs/full_K768/recon/9DEA_1_first_true.pdb
+open /Users/deepshah/workspace/6qVAEStrPred/runs/full_K768/recon/9DEA_1_first_pred.pdb
+dssp
+color #1 #257de0
+color #2 #f47230
+hide atoms
+cartoon
+show :2 atoms
+style :2 ball
+set bgColor white
+view

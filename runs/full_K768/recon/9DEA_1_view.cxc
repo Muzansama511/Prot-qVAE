@@ -1,0 +1,12 @@
+# ChimeraX view of 9DEA_1: true (blue) vs qVAE reconstruction (orange), already superposed.
+# Only atoms present in the true structure are in the files.
+open /Users/deepshah/workspace/6qVAEStrPred/runs/full_K768/recon/9DEA_1_true.pdb
+open /Users/deepshah/workspace/6qVAEStrPred/runs/full_K768/recon/9DEA_1_pred.pdb
+color #1 #257de0
+color #2 #f47230
+hide cartoons
+show atoms
+style stick
+color byhetero
+set bgColor white
+view
