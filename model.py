@@ -97,21 +97,22 @@ class QVAE(nn.Module):
           temperature tau; 'st': one-hot sample with straight-through gradient; 'hard': argmax entry
       decode(z or None, esm (B,L,1280) or None, pad) -> (B, L, 14, 3) local coordinates in
           Angstrom; the plain decoder of a non-recycling model
-      decode_step(z, esm, pad, prev_local, prev_glob, cycle) -> (B, L, 14, 3). One recycling pass,
-          the same computation for every cycle: the decoder reads the previous local and global
-          coordinates, its trunk is conditioned on the cycle number by adaptive layer norm, and
-          the output is prev_local + gate[cycle] * head
+      decode_step(z, esm, pad, prev_local, prev_glob) -> (B, L, 14, 3). One recycling pass, the
+          same computation for every cycle: the decoder reads the previous local and global
+          coordinates and the output is prev_local + head, so the head always predicts the shift from the
+          previous coordinates (the whole coordinates on cycle 0, where the previous are zero)
       decode_recycled(z, esm, pad, resolved, n_cycles) -> (B, L, 14, 3). Starts from all-zero
           coordinates and applies decode_step n_cycles times, chaining each output into global
-          coordinates (first-residue frame) for the next pass. Only the last pass carries gradient
+          coordinates (first-residue frame) for the next pass. Coordinates are detached between
+          passes. Only the last pass carries gradient
       forward(local, mask, gap, pad, esm, tau, mode, n_cycles, resolved) -> (predicted local
           coordinates, logits or None)
     recycle=R (max number of recycling passes, 0 = off) adds rec_in (reads the recycled input,
-    zero-initialised), dec.cond (adaptive layer norm table for cycles 0..R, zero-initialised) and
-    gate (one scalar per cycle on the output head, initialised to 1 for cycle 0 and 0 for the
-    rest). With those starting values, cycle 0 from zero coordinates equals the plain decoder and
-    every later cycle adds nothing, so a model loaded from a non-recycling checkpoint gives exactly
-    that checkpoint's output for any number of passes until these are trained."""
+    zero-initialised). Cycle 0 from zero coordinates equals the plain decoder, so a model loaded
+    from a non-recycling checkpoint gives exactly that checkpoint's output with one pass. Later
+    cycles do NOT start as a no-op: until rec_in is trained, each one adds the head's
+    whole-coordinate prediction again. The pass number is not given to the decoder (the adaptive
+    layer norm in Trunk/Block is switched off here: n_cond is left at 0)."""
     def __init__(self, K=768, width=384, depth=6, heads=8, d_code=64, quant="gumbel", use_esm=True,
                  d_esm=1280, recycle=0):
         super().__init__()
@@ -119,7 +120,6 @@ class QVAE(nn.Module):
         if recycle:
             self.rec_in = nn.Linear(84, width)
             nn.init.zeros_(self.rec_in.weight); nn.init.zeros_(self.rec_in.bias)
-            self.gate = nn.Parameter(torch.tensor([1.0] + [0.0] * int(recycle)))
         if quant != "off":
             self.enc_in = nn.Linear(42 + 14, width)
             self.gap_emb = nn.Embedding(9, width)
@@ -130,7 +130,7 @@ class QVAE(nn.Module):
         if use_esm:
             self.esm_in = nn.Sequential(nn.LayerNorm(d_esm), nn.Linear(d_esm, width))
         self.dec_in = nn.Linear((d_code if quant != "off" else 0) + (width if use_esm else 0), width)
-        self.dec = Trunk(width, depth, heads, n_cond=int(recycle))
+        self.dec = Trunk(width, depth, heads)
         self.dec_out = nn.Linear(width, 42)
 
     def encode(self, local, mask, gap, pad):
@@ -157,12 +157,11 @@ class QVAE(nn.Module):
         B, L = pad.shape
         return self.dec_out(self.dec(self._dec_in(z, esm), pad)).view(B, L, 14, 3) * SCALE
 
-    def decode_step(self, z, esm, pad, prev_local, prev_glob, cycle):
+    def decode_step(self, z, esm, pad, prev_local, prev_glob):
         B, L = pad.shape
         prev = torch.cat([(prev_local / SCALE).reshape(B, L, 42), (prev_glob / GSCALE).reshape(B, L, 42)], -1)
-        h = self.dec(self._dec_in(z, esm) + self.rec_in(prev), pad, cycle)
-        c = min(cycle, self.gate.numel() - 1)
-        return prev_local + self.gate[c] * self.dec_out(h).view(B, L, 14, 3) * SCALE
+        h = self.dec(self._dec_in(z, esm) + self.rec_in(prev), pad)
+        return prev_local + self.dec_out(h).view(B, L, 14, 3) * SCALE
 
     def decode_recycled(self, z, esm, pad, resolved, n_cycles):
         B, L = pad.shape
@@ -171,7 +170,7 @@ class QVAE(nn.Module):
         for c in range(n_cycles):
             last = c == n_cycles - 1
             with torch.set_grad_enabled(last and torch.is_grad_enabled()):
-                pred = self.decode_step(z, esm, pad, prev_local, prev_glob, c)
+                pred = self.decode_step(z, esm, pad, prev_local, prev_glob)
             if not last:
                 with torch.no_grad():
                     prev_local = pred.detach()

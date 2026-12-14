@@ -1,9 +1,10 @@
 # qVAEStrPred: a structure dictionary on top of ESM-2
 
-Status (2026-12-14, evening): dataset built; qVAE trained on the full set and stopped at about 4 A
-all-atom RMSD on held-out proteins (target: under 1 A); **a recycling fine-tune of that model is
-running now** (`full_K768_recycle`). The generator has not been started. Sections 1-9 are the plan;
-section 10 is what has been done and measured.
+Status (2026-12-15): dataset built; qVAE trained on the full set and stopped at about 4 A all-atom
+RMSD on held-out proteins (target: under 1 A); a recycling fine-tune of the decoder did not improve
+on it and was stopped; a second set of 10,000 proteins was built; **the generator (ESM-2 -> codes)
+is training on the combined set** and so far reaches about 10% code accuracy and 13 A structures on
+held-out proteins. Sections 1-9 are the plan; section 10 is what has been done and measured.
 
 ## 1. Goal
 
@@ -175,6 +176,8 @@ Plan: write the model against `scaled_dot_product_attention` and train on the la
 | `check_roundtrip.py` | Checks local -> global composition against stored global coordinates |
 | `plot_curves.py` | Training and validation curves for a run -> `runs/<name>/curves.png` |
 | `reconstruct.py` | Reconstruct one protein through the model; PDB files and a figure, existing atoms only |
+| `train_gen.py` | Train the generator (ESM-2 -> codes) against a frozen stage 1 model; scores generator -> decoder structures |
+| `build_more.py` | Build a second protein set (new PDB sequence families) in the same formats: `data/more/` |
 
 Python: `/Users/deepshah/miniconda3/envs/ml/bin/python`. Logs: `/Users/deepshah/workspace/tmp/2026-12-14_qvae_*.log`.
 Checkpoints and per-evaluation logs: `runs/<name>/`.
@@ -267,44 +270,88 @@ What the run showed:
 - **Clashes.** The misplaced helices overlap neighbours. FAPE has no steric term and is capped at
   10 A, so it does not penalise overlap as such. Not yet counted.
 
-### Recycling fine-tune (running)
+### Recycling fine-tune (stopped; no gain over the base model)
 
 Idea (user): the encoder and dictionary do their job; the decoder gets each residue slightly wrong
 and the errors compound. Let the decoder look at its own result and correct it, and use a Huber
 loss for the local regression.
 
-What is implemented (`model.py`: `decode_step`, `decode_recycled`; `train.py`: `--recycle`,
+Final design (`model.py`: `decode_step`, `decode_recycled`; `train.py`: `--recycle`, `--rec_start`,
 `--huber`, `--local_w`, `--rec_lr_mult`):
 
-- **One uniform step for every pass.** The decoder reads the previous coordinates (local, and
-  chained into global; all zeros before the first pass), its layer norms are conditioned on the
-  pass number (adaptive layer norm), and the output is `previous + gate[pass] * head`.
-- **Starts identical to the base model.** `gate` starts at 1 for pass 0 and 0 for later passes; the
-  layer reading the fed-back coordinates and the adaptive-layer-norm table start at zero. Checked:
-  output equals the base model exactly for 1, 3 and 6 passes before training.
-- **Number of passes** per training step: 1 + min(5, round(Gamma(3))); 6 at evaluation. Coordinates
-  are detached between passes; only the last pass carries gradient.
+- **One uniform step for every pass:** `new = previous + head`. The decoder reads the previous
+  coordinates (local, and chained into global; all zeros before the first pass) through one added,
+  zero-initialised layer (`rec_in`). The head therefore predicts the whole structure on pass 0 and
+  a shift afterwards. The pass number is not given to the decoder (adaptive layer norm on the pass
+  number exists in `Trunk`/`Block` but is switched off).
+- **Passes:** the first `--rec_start` (500) steps use one pass; then 1 + min(5, round(Gamma(3)))
+  per step; 6 at evaluation. Coordinates are detached between passes; only the last pass is trained.
 - **Everything is trainable**, encoder and dictionary included.
 - **Loss:** 4 x Huber (delta 1 A) on local coordinates + FAPE (+ the usage term).
 - **Learning rates are read from `runs/<name>/lr.json` at every epoch** (198 steps) and can be
-  edited while training runs: `lr` (base, 1e-4) and `rec_lr` (the pieces added for recycling, 1e-3).
-  The plateau rule halves both in the file.
+  edited while training runs: `lr` (base, 1e-4) and `rec_lr` (`rec_in`, 1e-3). The plateau rule
+  halves both in the file.
 
-Runs, all starting from `runs/full_K768/ckpt.pt` (validation: 4.04 A all-atom, 0.60 A local):
+Runs, all starting from `runs/full_K768/ckpt.pt` (held-out: 4.04 A all-atom, 0.60 A local, 65% chi-1;
+2.59 A on a 300-protein training sample):
 
-| Run | Design | Steps | Validation all-atom RMSD, 6 passes / 1 pass (A) | Local error (A) |
+| Run | Design | Steps | Held-out all-atom RMSD, 6 passes / 1 pass (A) | Local error (A) |
 |---|---|---|---|---|
-| `full_K768_recycle_v1_nonresidual` | each pass re-predicts the coordinates; fed-back layer at 10x rate | 4,000 | 4.16 / 4.13 | 0.585 |
-| `full_K768_recycle` | uniform residual step with pass-number conditioning (above) | running | | |
+| `full_K768_recycle_v1_nonresidual` | each pass re-predicts the coordinates | 4,000 | 4.16 / 4.13 | 0.585 |
+| `full_K768_recycle_v3_diverged` | residual, per-pass gate and adaptive layer norm at 10x rate, loss on last pass | 1,500 | 23.4 / 55.0 | 2.30 |
+| `full_K768_recycle_v4_gated` | same with loss on first and last pass | 1,000 | 4.217 / 4.216 (gates stayed at 0) | 0.594 |
+| `full_K768_recycle` | final design above | 26,700 | best 4.18 / 4.18 (step 13,000); last 4.32 / 4.39 | 0.62 at the end |
 
-The first design gave no benefit from recycling (difference within +/- 0.03 A at every
-evaluation). Three earlier attempts were stopped within 2,000 steps to change settings (frozen
-encoder; 1x rate on the fed-back layer, where it stayed 50 times weaker than the main input layer;
-a version with a separate code path for pass 0); their logs are kept in
-`/Users/deepshah/workspace/tmp/` with `aborted` in the name.
+Outcome of the final run: it learned to output a shift on later passes, but six passes never beat
+the base model (best 4.18 A against 4.04 A), single evaluations swung between 4.2 and 8.2 A at
+constant rate, chi-1 fell to 32-45%, and the fit to training proteins was lost (4.24 A on the
+training sample at step 19,000 against the base's 2.59 A). Two learning-rate halvings (steps 19,000
+and 25,000) brought local error back to 0.62 A but not the global structure. Open explanations, not
+tested: the decoder is not told which pass it is on; the dataset is small.
 
-Command for the running run: see the header of `train.py`. Log:
-`/Users/deepshah/workspace/tmp/2026-12-14_qvae_full_K768_recycle.log`.
+### Second protein set (`data/more/`, built 2026-12-15)
+
+`build_more.py`: PDB X-ray chains at 2.5 A or better, 40-400 residues, one chain per 30%
+sequence-identity cluster (RCSB clustering), excluding every cluster that contains a PDB protein of
+the pilot set (all 200 validation and test proteins included). 14,264 new clusters were available;
+11,500 chains were downloaded without failures and 10,000 kept: 955,973 residues, 934,700 with
+backbone. Each is a crop of at most 99 residues with ESM-2 650M layer-33 embeddings computed on the
+full chain. Used as extra training data only.
+
+`data/more/esm.npz` (2.4 GB) is over GitHub's file limit and is not in the repository; rebuild it
+with `python build_more.py embed` (about 50 minutes on an M5). The pilot set's embeddings live outside
+this folder, in `/Users/deepshah/workspace/esm2_embeddings/`.
+
+Check with the frozen stage 1 model and true codes on 300 of them: local error 0.61 A, chi-1 65%
+(pilot held-out: 0.60 A, 65%), all-atom RMSD 5.34 A (median 4.39; pilot held-out 4.04). Swapping in
+another protein's embeddings gives 8.22 A, so the embeddings are matched to the right proteins.
+Not checked: the 344 AlphaFold-model proteins of the pilot set against the clustering (none is in
+validation or test); why the global RMSD is higher on the new proteins.
+
+### Generator (ESM-2 -> codes), `train_gen.py`
+
+Frozen stage 1 model `runs/full_K768/ckpt.pt`: its encoder labels each residue with a code
+distribution, its decoder turns the generator's top code into a structure for scoring. The decoder
+is never trained and is not in the loss. With true codes the decoder gives 4.04 A on held-out
+proteins. Cross-entropy of a uniform guess over 768 codes is 6.64; of the overall code frequencies
+about 5.9-6.0. Accuracy is against the encoder's top code.
+
+| Run | Layers x width (params) | Training proteins | Target | Steps | Top-1 train / held-out | Held-out all-atom RMSD (A) |
+|---|---|---|---|---|---|---|
+| `gen_d12` | 12 x 512 (38.9M) | 6,361 | one-hot | 3,400 (stopped) | 94% / 5.9% | 13.3 |
+| `gen_d6_soft` | 6 x 256 (5.3M) | 6,361 | encoder distribution, T = 1 | 8,000 (stopped) | 49% / 7.1% (best held-out 8.7% at step 1,000) | 12.4-12.9 |
+| `gen_d6_t03_more` | 6 x 256 (5.3M) | 16,361 | encoder distribution, T = 0.3 | running; step 3,000 | 11.2% / 9.8% | 13.3 |
+
+- On the pilot set alone both model sizes memorised the training proteins and stayed at 7-9%
+  held-out accuracy; held-out cross-entropy rose from step 1,000 on.
+- With 2.6 times more training proteins, training and held-out accuracy stay level for the first
+  3,000 steps and held-out accuracy is about 10%. Two things changed at once (data and target
+  temperature), so their effects are not separated.
+- In every run the held-out structure is 12-14 A, the level of the one-fixed-code ablation (12.0 A).
+- Not computed: the accuracy obtainable from the amino-acid type alone.
+
+Command for the running run: see the header of `train_gen.py`. Log:
+`/Users/deepshah/workspace/tmp/2026-12-15_qvae_gen_d6_t03_more.log`.
 
 ### Bucket list (not started; nothing here runs without the user)
 
