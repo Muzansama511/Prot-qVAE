@@ -7,7 +7,7 @@ Overfit test on the first N usable proteins: add --overfit N (evaluates on those
 Controls: --quant none (no quantisation), --quant off (ESM-2 only), --no_esm (dictionary only).
 Stage 2 (decoder recycling on a trained model):
   python -u train.py --name full_K768_recycle --init runs/full_K768/ckpt.pt \\
-      --recycle 5 --rec_lr_mult 10 --huber 1.0 --local_w 4 --hard_only --saturate --anneal --patience 6 --lr 1e-4 \\
+      --recycle 5 --rec_start 500 --rec_lr_mult 10 --huber 1.0 --local_w 4 --hard_only --saturate --anneal --patience 6 --lr 1e-4 \\
       --steps 400000 --bs 32 --eval_every 1000
 
 Writes runs/<name>/log.jsonl (one line per evaluation), ckpt.pt (latest) and, with --saturate,
@@ -96,7 +96,7 @@ def losses(model, b, perm, tau, mode, fape_w, n_cycles=1, huber=0.0):
 
 def write_lrs(path, lrs):
     """Write the learning-rate file: JSON with "lr" (everything except the recycling input layer)
-    and "rec_lr" (the pieces added for recycling: rec_in, gate, dec.cond)."""
+    and "rec_lr" (rec_in, the layer that reads the recycled coordinates)."""
     with open(path, "w") as f:
         json.dump(lrs, f, indent=1)
 
@@ -183,9 +183,9 @@ def evaluate(model, d, idx, perm, dev, bs=128, n_cycles=1):
 
 def main():
     """Parse arguments, load data, train, and write the log and checkpoints under runs/<name>/.
-    Loss = local_w * local_loss + fape_w * fape + kl_weight * kl + usage_w * usage (the last two only when
-    the encoder is trained). With --recycle R each step uses 1 + min(R, round(Gamma(3))) decoder
-    passes and evaluation uses 1 + R; learning rates come from lr.json (see the file header). --freeze_encoder trains the decoder side only, on the
+    Loss = local_w * local_loss + fape_w * fape (on the last recycling pass only) + kl_weight * kl + usage_w * usage (the last two only when
+    the encoder is trained). With --recycle R the first --rec_start steps use one decoder pass, then
+    each step uses 1 + min(R, round(Gamma(3))) passes; evaluation uses 1 + R; learning rates come from lr.json (see the file header). --freeze_encoder trains the decoder side only, on the
     encoder's best-scoring codes."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
@@ -212,6 +212,7 @@ def main():
     ap.add_argument("--init", default="")
     ap.add_argument("--hard_only", action="store_true")
     ap.add_argument("--recycle", type=int, default=0)
+    ap.add_argument("--rec_start", type=int, default=500)
     ap.add_argument("--freeze_encoder", action="store_true")
     ap.add_argument("--huber", type=float, default=0.0)
     ap.add_argument("--local_w", type=float, default=1.0)
@@ -232,7 +233,7 @@ def main():
                  use_esm=not a.no_esm, recycle=a.recycle).to(dev)
     if a.init:
         missing = model.load_state_dict(torch.load(a.init, map_location=dev)["model"], strict=False)
-        assert not missing.unexpected_keys and all(k.startswith(("rec_in", "gate", "dec.cond")) for k in missing.missing_keys), missing
+        assert not missing.unexpected_keys and all(k.startswith("rec_in") for k in missing.missing_keys), missing
         print(f"initialised from {a.init}", flush=True)
     print(f"params {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M", flush=True)
     if a.freeze_encoder:
@@ -240,7 +241,7 @@ def main():
             p.requires_grad = not n_.startswith(("enc", "gap_emb", "codebook"))
     params = [p for p in model.parameters() if p.requires_grad]
     print(f"trainable {sum(p.numel() for p in params) / 1e6:.2f}M", flush=True)
-    new = ("rec_in", "gate", "dec.cond")
+    new = ("rec_in",)
     rec = [p for n_, p in model.named_parameters() if p.requires_grad and n_.startswith(new)]
     rest = [p for n_, p in model.named_parameters() if p.requires_grad and not n_.startswith(new)]
     groups = [{"params": rest, "key": "lr"}] + ([{"params": rec, "key": "rec_lr"}] if rec else [])
@@ -271,7 +272,7 @@ def main():
         b = batch_of(d, tr[torch.randint(len(tr), (a.bs,))], dev)
         if a.freeze_encoder:
             mode = "hard"
-        n_cyc = 1 + min(a.recycle, int(round(np.random.gamma(3.0)))) if a.recycle else 1
+        n_cyc = 1 + min(a.recycle, int(round(np.random.gamma(3.0)))) if a.recycle and step >= a.rec_start else 1
         out, *_ = losses(model, b, perm, tau, mode, a.fape_w, n_cyc, a.huber)
         loss = a.local_w * out["local_loss"] + a.fape_w * out["fape"]
         if not a.freeze_encoder:
