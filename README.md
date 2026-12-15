@@ -420,6 +420,33 @@ Held-out proteins (99), hard codes:
 
 Logs: `/Users/deepshah/workspace/tmp/2026-12-15_qvae_K256_noesm_gfape*.log`.
 
+### From a fresh clone
+
+Everything needed to rerun is in the repository except three kinds of file, each over GitHub's
+100 MB limit:
+
+| Missing after a clone | Size | How to get it back |
+|---|---|---|
+| `data/esm.npz` (pilot ESM-2 embeddings) | 1.6 GB | `python -u build_pilot_esm.py` |
+| `data/more/esm.npz` (second set's ESM-2 embeddings) | 2.3 GB | `python -u build_more.py embed` |
+| `runs/gen_d12/best.pt`, `ckpt.pt` (the generator that memorised) | 148 MB each | not recoverable except by retraining; `log.jsonl` is kept |
+
+```
+pip install -r requirements.txt          # Python 3.12
+python -u build_pilot_esm.py             # needed by anything that uses ESM-2: full_K768, train_gen.py
+python -u build_more.py embed            # needed for --extra data/more with ESM-2, and for train_gen.py --extra
+python -u train.py --name K256_noesm_gfape ...   # structure-only runs (--no_esm) need neither embedding file
+```
+
+- Both embedding scripts download the ESM-2 650M weights (2.5 GB) on first use and run on MPS or CPU.
+- `data/atom14.npz`, `data/more/atom14.npz` and both per-protein caches are in the repository, so
+  no structure has to be downloaded again. To rebuild them from scratch use `data/structures.tsv`;
+  `build_atom14.py` as written reads its protein list from a file outside this repository
+  (`esm2_embeddings/dataset.npz`), whose contents the table reproduces (ids, crops, sequences, splits).
+- All checkpoints other than `gen_d12` are in `runs/`, with their per-evaluation `log.jsonl`.
+- The log paths quoted in this README (`/Users/deepshah/workspace/tmp/...`) are on the original
+  machine only; every number in the tables is also in the corresponding `runs/<name>/log.jsonl`.
+
 ### Bucket list (not started; nothing here runs without the user)
 
 - Energy fine-tune with tmol, as in RFD4, to remove clashes. First check that tmol runs locally.
