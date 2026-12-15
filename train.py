@@ -5,6 +5,10 @@ Run, from this directory, with the ml env python:
       --steps 400000 --bs 32 --eval_every 1000 > /Users/deepshah/workspace/tmp/<log> 2>&1
 Overfit test on the first N usable proteins: add --overfit N (evaluates on those same proteins).
 Controls: --quant none (no quantisation), --quant off (ESM-2 only), --no_esm (dictionary only).
+Structure-only model with a 256-entry dictionary on the pilot set plus data/more, FAPE in the global
+frame only and a per-residue self FAPE (no ESM-2 anywhere):
+  python -u train.py --name K256_noesm_gfape --K 256 --no_esm --extra data/more --fape_global \\
+      --saturate --anneal --patience 6 --soft_steps 3600 --steps 400000 --bs 32 --eval_every 1000
 Stage 2 (decoder recycling on a trained model):
   python -u train.py --name full_K768_recycle --init runs/full_K768/ckpt.pt \\
       --recycle 5 --rec_start 500 --rec_lr_mult 10 --huber 1.0 --local_w 4 --hard_only --saturate --anneal --patience 6 --lr 1e-4 \\
@@ -64,13 +68,16 @@ def schedule(step, steps, a):
     return a.tau1, "st", 0.0
 
 
-def losses(model, b, perm, tau, mode, fape_w, n_cycles=1, huber=0.0):
+def losses(model, b, perm, tau, mode, fape_w, n_cycles=1, huber=0.0, full_fape=True):
     """One forward pass. Picks the symmetric-atom naming closest to the prediction, then returns
     (out, pred_local, pred_global, true_global, atom_mask, logits) where out holds scalars:
       local  mean atom distance in the previous residue's frame (Angstrom); always reported
       local_loss  the local term actually optimised: `local`, or the Huber loss if huber > 0 (delta
              in Angstrom)
-      fape   frame-aligned point error on the composed structure (Angstrom, capped at 10)
+      fape   frame-aligned point error on the composed structure over all residue frames
+             (Angstrom, capped at 10); zero if full_fape is False (it is the costly term)
+      fape_g  the same error in the global (first-residue) frame only, not capped (Angstrom)
+      fape_self  error of each residue's own atoms in its own frame (Angstrom)
       kl     per-residue KL of the code distribution to uniform
       usage  KL of the batch-average code distribution to uniform (0 = every entry used equally)
     n_cycles is the number of decoder passes (1 = no recycling). fape_w is unused here; the weights
@@ -83,7 +90,9 @@ def losses(model, b, perm, tau, mode, fape_w, n_cycles=1, huber=0.0):
     out = {"local": geom.local_loss(pred, tl, tm)}
     out["local_loss"] = geom.huber_loss(pred, tl, tm, huber) if huber > 0 else out["local"]
     pg = geom.compose(pred, b["resolved"])
-    out["fape"] = geom.fape(pg, tg, tm, b["resolved"])
+    out["fape"] = geom.fape(pg, tg, tm, b["resolved"]) if full_fape else torch.zeros((), device=pred.device)
+    out["fape_g"] = geom.fape_global(pg, tg, tm)
+    out["fape_self"] = geom.fape_self(pred, tl, tm)
     out["kl"] = torch.zeros((), device=pred.device); out["usage"] = torch.zeros((), device=pred.device)
     if logits is not None:
         lp = F.log_softmax(logits.float(), -1)
@@ -141,13 +150,14 @@ def ca_lddt(p, t):
 @torch.no_grad()
 def evaluate(model, d, idx, perm, dev, bs=128, n_cycles=1):
     """Evaluate with hard (argmax) codes on proteins idx. Returns a dict of means over proteins:
-    local_A, fape, rmsd_all / rmsd_bb (N, CA, C, O) / rmsd_ca after superposition (Angstrom),
+    local_A, fape (all residue frames, capped), fape_g (global frame only), fape_self (own atoms in
+    own frame), rmsd_all / rmsd_bb (N, CA, C, O) / rmsd_ca after superposition (Angstrom),
     rmsd_all_median, lddt_ca, chi1_ok (fraction within 20 degrees), and for a dictionary model
     codes_used and perplexity (effective number of entries). With n_cycles > 1 (recycling) the metrics
     are for n_cycles decoder passes and rmsd_all_c1 is the all-atom RMSD of a single pass, for
     comparison. Leaves the model in train mode."""
     model.eval()
-    acc = {k: [] for k in ("local_A", "fape", "rmsd_all", "rmsd_bb", "rmsd_ca", "lddt_ca", "chi1_ok")}
+    acc = {k: [] for k in ("local_A", "fape", "fape_g", "fape_self", "rmsd_all", "rmsd_bb", "rmsd_ca", "lddt_ca", "chi1_ok")}
     counts = torch.zeros(model.K if model.quant == "gumbel" else 1)
     for s in range(0, len(idx), bs):
         b = batch_of(d, idx[s:s + bs], dev)
@@ -157,6 +167,7 @@ def evaluate(model, d, idx, perm, dev, bs=128, n_cycles=1):
             pg1, tg1, tm1 = pg1.cpu().numpy(), tg1.cpu().numpy(), tm1.cpu().numpy()
             acc.setdefault("rmsd_all_c1", []).extend(kabsch_rmsd(pg1[i][tm1[i]], tg1[i][tm1[i]]) for i in range(len(pg1)))
         acc["local_A"].append(out["local"].item()); acc["fape"].append(out["fape"].item())
+        acc["fape_g"].append(out["fape_g"].item()); acc["fape_self"].append(out["fape_self"].item())
         if logits is not None:
             codes = logits.argmax(-1)[b["resolved"]].cpu()
             counts += torch.bincount(codes, minlength=model.K).float()
@@ -183,14 +194,19 @@ def evaluate(model, d, idx, perm, dev, bs=128, n_cycles=1):
 
 def main():
     """Parse arguments, load data, train, and write the log and checkpoints under runs/<name>/.
-    Loss = local_w * local_loss + fape_w * fape (on the last recycling pass only) + kl_weight * kl + usage_w * usage (the last two only when
+    Loss = local_w * local_loss + fape_w * fape (on the last recycling pass only; with --fape_global
+    the FAPE term is fape_w * fape_g + self_w * fape_self instead, see losses) + kl_weight * kl + usage_w * usage (the last two only when
     the encoder is trained). With --recycle R the first --rec_start steps use one decoder pass, then
     each step uses 1 + min(R, round(Gamma(3))) passes; evaluation uses 1 + R; learning rates come from lr.json (see the file header). --freeze_encoder trains the decoder side only, on the
-    encoder's best-scoring codes."""
+    encoder's best-scoring codes. --extra FOLDER appends the proteins of a second set (build_more.py)
+    to the training data; validation is always the pilot set's."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
     ap.add_argument("--quant", default="gumbel", choices=["gumbel", "none", "off"])
     ap.add_argument("--no_esm", action="store_true")
+    ap.add_argument("--extra", default="")
+    ap.add_argument("--fape_global", action="store_true")
+    ap.add_argument("--self_w", type=float, default=1.0)
     ap.add_argument("--K", type=int, default=768)
     ap.add_argument("--d_code", type=int, default=64)
     ap.add_argument("--width", type=int, default=384)
@@ -224,7 +240,7 @@ def main():
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     dev = "mps" if torch.backends.mps.is_available() else "cpu"
     out_dir = os.path.join(HERE, "runs", a.name); os.makedirs(out_dir, exist_ok=True)
-    d = data.load(with_esm=not a.no_esm or a.quant == "off")
+    d = data.load_all(a.extra, with_esm=not a.no_esm or a.quant == "off")
     tr, va = data.split_index(d, "train"), data.split_index(d, "val")
     if a.overfit:
         tr = torch.where(d["keep"])[0][:a.overfit]; va = tr
@@ -273,8 +289,11 @@ def main():
         if a.freeze_encoder:
             mode = "hard"
         n_cyc = 1 + min(a.recycle, int(round(np.random.gamma(3.0)))) if a.recycle and step >= a.rec_start else 1
-        out, *_ = losses(model, b, perm, tau, mode, a.fape_w, n_cyc, a.huber)
-        loss = a.local_w * out["local_loss"] + a.fape_w * out["fape"]
+        out, *_ = losses(model, b, perm, tau, mode, a.fape_w, n_cyc, a.huber, not a.fape_global)
+        if a.fape_global:
+            loss = a.local_w * out["local_loss"] + a.fape_w * out["fape_g"] + a.self_w * out["fape_self"]
+        else:
+            loss = a.local_w * out["local_loss"] + a.fape_w * out["fape"]
         if not a.freeze_encoder:
             loss = loss + klw * out["kl"] + a.usage_w * out["usage"]
         opt.zero_grad(set_to_none=True); loss.backward()
@@ -283,10 +302,11 @@ def main():
             run[k] = 0.98 * run.get(k, v.item()) + 0.02 * v.item()
         if step % 100 == 0:
             print(f"step {step} tau {tau:.2f} {mode} local {run['local']:.3f} fape {run['fape']:.3f} "
-                  f"kl {run['kl']:.2f} usage {run['usage']:.2f} {(time.time() - t0) / step:.3f}s/step", flush=True)
+                  f"fape_g {run['fape_g']:.3f} self {run['fape_self']:.3f} kl {run['kl']:.2f} usage {run['usage']:.2f} {(time.time() - t0) / step:.3f}s/step", flush=True)
         if step % a.eval_every == 0 or step == a.steps:
             res = evaluate(model, d, va, perm, dev, n_cycles=n_eval)
-            res.update(step=step, tau=tau, mode=mode, train_local=run["local"], train_fape=run["fape"], lr=lr)
+            res.update(step=step, tau=tau, mode=mode, train_local=run["local"], train_fape=run["fape"], train_fape_g=run["fape_g"],
+                       train_fape_self=run["fape_self"], lr=lr)
             if a.saturate and mode == "st":
                 if res["rmsd_all"] < best * 0.99:
                     best, bad = res["rmsd_all"], 0
