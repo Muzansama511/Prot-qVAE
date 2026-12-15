@@ -1,7 +1,8 @@
 """Load the pilot dataset into padded tensors and precompute the local-frame representation.
 
 Reads data/atom14.npz (from build_atom14.py) and, optionally, the ESM-2 650M embeddings in
-/Users/deepshah/workspace/esm2_embeddings/esm.npz. Both share one protein and residue order.
+/Users/deepshah/workspace/esm2_embeddings/esm.npz or, when that file is absent, data/esm.npz (from
+build_pilot_esm.py). Both share one protein and residue order.
 Not runnable; imported by train.py and check_roundtrip.py.
 
 Index:
@@ -17,6 +18,8 @@ import geom
 HERE = os.path.dirname(os.path.abspath(__file__))
 ATOM14 = os.path.join(HERE, "data", "atom14.npz")
 ESM = "/Users/deepshah/workspace/esm2_embeddings/esm.npz"
+if not os.path.exists(ESM):
+    ESM = os.path.join(HERE, "data", "esm.npz")
 LMAX = 99
 
 

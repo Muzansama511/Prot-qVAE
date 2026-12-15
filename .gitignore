@@ -3,6 +3,8 @@
 
 # Over GitHub's 100 MB file limit; rebuild locally
 # data/more/esm.npz: python build_more.py embed
+# data/esm.npz: python build_pilot_esm.py
 # runs/gen_d12/*.pt: the 38.9M-parameter generator that memorised (log.jsonl is tracked)
 data/more/esm.npz
+data/esm.npz
 runs/gen_d12/*.pt

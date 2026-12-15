@@ -177,6 +177,7 @@ Plan: write the model against `scaled_dot_product_attention` and train on the la
 | `plot_curves.py` | Training and validation curves for a run -> `runs/<name>/curves.png` |
 | `reconstruct.py` | Reconstruct one protein through the model; PDB files and a figure, existing atoms only |
 | `train_gen.py` | Train the generator (ESM-2 -> codes) against a frozen stage 1 model; scores generator -> decoder structures |
+| `build_pilot_esm.py` | Rebuild the pilot set's ESM-2 embeddings from `data/structures.tsv` -> `data/esm.npz` |
 | `build_more.py` | Build a second protein set (new PDB sequence families) in the same formats: `data/more/` |
 
 Python: `/Users/deepshah/miniconda3/envs/ml/bin/python`. Logs: `/Users/deepshah/workspace/tmp/2026-12-14_qvae_*.log`.
@@ -189,12 +190,15 @@ lists every structure in both sets, one row per protein (16,574 rows: 16,230 PDB
 AlphaFold database models, 16,148 distinct entries). Columns: `set` (`pilot` = `data/atom14.npz`,
 `more` = `data/more/atom14.npz`), `id`, `source` (PDB or AFDB), `accession` (PDB entry or UniProt
 accession), `pdb_entity`, `chain` (the chain actually used), `crop_start` (0-based start of the crop
-in the full sequence), `length`, `split`, `sequence` (the cropped sequence, at most 99 residues).
+in the full sequence), `length`, `split`, `sequence` (the cropped sequence, at most 99 residues), `full_sequence` (the
+whole chain, which is what ESM-2 is run on).
 PDB files are `https://files.rcsb.org/download/<entry>.cif.gz`; AlphaFold models are
 `AF-<accession>-F1-model_v4.cif`, falling back to `v6` (which of the two was served is not recorded).
-Not in this repository: the pilot set's ESM-2 embeddings (`esm2_embeddings/esm.npz`, outside this
-folder) and `data/more/esm.npz` (rebuild with `python build_more.py embed`); both are ESM-2 650M
-layer 33 of the full sequence, cropped to the rows in the table.
+Not in this repository (each over GitHub's file limit): the pilot set's ESM-2 embeddings (rebuild
+with `python -u build_pilot_esm.py` -> `data/esm.npz`, which `data.py` reads when the original
+outside this folder is absent) and `data/more/esm.npz` (rebuild with `python build_more.py embed`).
+Both are ESM-2 650M layer 33 of the full sequence, cropped to the rows in the table. The pilot
+rebuild was checked against the originals on 200 proteins (per-residue cosine 1.0).
 
 - All 6,574 proteins built; 6,562 match the old C-alpha coordinates to under 0.2 A.
 - Usable after filters: 6,558 proteins (6,361 train / 99 val / 98 test), 617,842 resolved residues.
