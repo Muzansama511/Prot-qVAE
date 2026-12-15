@@ -184,6 +184,18 @@ Checkpoints and per-evaluation logs: `runs/<name>/`.
 
 ### Dataset
 
+**Reproducing the data.** `requirements.txt` pins the package versions used. `data/structures.tsv`
+lists every structure in both sets, one row per protein (16,574 rows: 16,230 PDB chains and 344
+AlphaFold database models, 16,148 distinct entries). Columns: `set` (`pilot` = `data/atom14.npz`,
+`more` = `data/more/atom14.npz`), `id`, `source` (PDB or AFDB), `accession` (PDB entry or UniProt
+accession), `pdb_entity`, `chain` (the chain actually used), `crop_start` (0-based start of the crop
+in the full sequence), `length`, `split`, `sequence` (the cropped sequence, at most 99 residues).
+PDB files are `https://files.rcsb.org/download/<entry>.cif.gz`; AlphaFold models are
+`AF-<accession>-F1-model_v4.cif`, falling back to `v6` (which of the two was served is not recorded).
+Not in this repository: the pilot set's ESM-2 embeddings (`esm2_embeddings/esm.npz`, outside this
+folder) and `data/more/esm.npz` (rebuild with `python build_more.py embed`); both are ESM-2 650M
+layer 33 of the full sequence, cropped to the rows in the table.
+
 - All 6,574 proteins built; 6,562 match the old C-alpha coordinates to under 0.2 A.
 - Usable after filters: 6,558 proteins (6,361 train / 99 val / 98 test), 617,842 resolved residues.
 - Round trip (compose local coordinates, compare to global): worst atom 6e-4 A.

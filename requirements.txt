@@ -1,0 +1,8 @@
+# Python 3.12. Versions are the ones every result in README.md was produced with
+# (macOS, Apple M5, PyTorch MPS backend). Install: pip install -r requirements.txt
+torch==2.14.0        # model, training, ESM-2 inference
+numpy==2.5.2         # data files (.npz)
+gemmi==0.7.5         # mmCIF parsing in build_atom14.py and build_more.py
+requests==2.34.2     # RCSB and AlphaFold database downloads
+fair-esm==2.0.0      # ESM-2 650M (esm2_t33_650M_UR50D) in build_more.py embed
+matplotlib==3.11.2   # plot_curves.py and reconstruct.py figures
