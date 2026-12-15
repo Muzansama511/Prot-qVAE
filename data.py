@@ -6,6 +6,7 @@ Not runnable; imported by train.py and check_roundtrip.py.
 
 Index:
   load          build the dict of tensors used for training and evaluation
+  load_all      load(), with a second protein set (build_more.py) appended as training data
   split_index   indices of usable proteins in a split (train / val / test)
 """
 import os
@@ -75,6 +76,23 @@ def load(max_ca_rmsd=0.2, with_esm=True):
         for i in range(n):
             emb[i, : eo[i + 1] - eo[i]] = torch.from_numpy(raw[eo[i]:eo[i + 1]])
         d["esm"] = emb
+    return d
+
+
+def load_all(extra="", max_ca_rmsd=0.2, with_esm=True):
+    """load() for the pilot set; if `extra` is a folder holding atom14.npz (and esm.npz when with_esm)
+    in the same formats (from build_more.py, e.g. 'data/more' relative to the current directory),
+    load it too and append its proteins. Returns the dict described in load(): tensors concatenated
+    along the protein axis, split and ids as numpy arrays. The extra proteins all carry split
+    'train'. No files written."""
+    global ATOM14, ESM
+    d = load(max_ca_rmsd, with_esm)
+    if extra:
+        pilot = ATOM14, ESM
+        ATOM14, ESM = os.path.join(extra, "atom14.npz"), os.path.join(extra, "esm.npz")
+        e = load(max_ca_rmsd, with_esm)
+        ATOM14, ESM = pilot
+        d = {k: np.concatenate([d[k], e[k]]) if isinstance(d[k], np.ndarray) else torch.cat([d[k], e[k]]) for k in d}
     return d
 
 

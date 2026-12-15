@@ -2,9 +2,9 @@
 
 Status (2026-12-15): dataset built; qVAE trained on the full set and stopped at about 4 A all-atom
 RMSD on held-out proteins (target: under 1 A); a recycling fine-tune of the decoder did not improve
-on it and was stopped; a second set of 10,000 proteins was built; **the generator (ESM-2 -> codes)
-is training on the combined set** and so far reaches about 10% code accuracy and 13 A structures on
-held-out proteins. Sections 1-9 are the plan; section 10 is what has been done and measured.
+on it and was stopped; a second set of 10,000 proteins was built; **the generator (ESM-2 -> codes),
+trained on the combined set, reaches about 10% code accuracy and 12 A structures on held-out
+proteins**, far from the 4 A the true codes give. A structure-only qVAE with 256 entries and no ESM-2 in the decoder (global + self FAPE) reconstructs each residue better (0.47 A local, 87% chi-1) but the whole chain worse (5.8 A); stopped at step 54,300. Sections 1-9 are the plan; section 10 is what has been done and measured.
 
 ## 1. Goal
 
@@ -169,8 +169,8 @@ Plan: write the model against `scaled_dot_product_attention` and train on the la
 | File | Purpose |
 |---|---|
 | `build_atom14.py` | Download structures, build `data/atom14.npz` aligned to the ESM-2 embeddings |
-| `data.py` | Load into padded tensors, compute local-frame coordinates |
-| `geom.py` | Frames, local/global conversion, chain composition, local loss, FAPE |
+| `data.py` | Load into padded tensors, compute local-frame coordinates; `load_all` adds a second set |
+| `geom.py` | Frames, local/global conversion, chain composition, local loss, FAPE (all frames, global frame, self) |
 | `model.py` | Encoder, Gumbel-softmax dictionary, decoder, decoder recycling |
 | `train.py` | Training loop, schedules, hard-code evaluation (entry point) |
 | `check_roundtrip.py` | Checks local -> global composition against stored global coordinates |
@@ -340,18 +340,69 @@ about 5.9-6.0. Accuracy is against the encoder's top code.
 |---|---|---|---|---|---|---|
 | `gen_d12` | 12 x 512 (38.9M) | 6,361 | one-hot | 3,400 (stopped) | 94% / 5.9% | 13.3 |
 | `gen_d6_soft` | 6 x 256 (5.3M) | 6,361 | encoder distribution, T = 1 | 8,000 (stopped) | 49% / 7.1% (best held-out 8.7% at step 1,000) | 12.4-12.9 |
-| `gen_d6_t03_more` | 6 x 256 (5.3M) | 16,361 | encoder distribution, T = 0.3 | running; step 3,000 | 11.2% / 9.8% | 13.3 |
+| `gen_d6_t03_more` | 6 x 256 (5.3M) | 16,361 | encoder distribution, T = 0.3 | 20,000 (finished) | 33.1% / 9.1% (best held-out 10.0% at step 2,000) | 11.8 at the end; best 11.7 (step 16,000) |
 
 - On the pilot set alone both model sizes memorised the training proteins and stayed at 7-9%
   held-out accuracy; held-out cross-entropy rose from step 1,000 on.
 - With 2.6 times more training proteins, training and held-out accuracy stay level for the first
-  3,000 steps and held-out accuracy is about 10%. Two things changed at once (data and target
-  temperature), so their effects are not separated.
-- In every run the held-out structure is 12-14 A, the level of the one-fixed-code ablation (12.0 A).
+  3,000 steps and held-out accuracy peaks at 10.0% (top-5 31%); held-out cross-entropy is lowest at
+  step 3,000 (4.29) and rises to 5.09 by the end while training accuracy climbs to 33%. So more data
+  delayed memorisation (from step 1,000 to 3,000) and raised the held-out peak by about 1.3 points.
+  Two things changed at once (data and target temperature), so their effects are not separated.
+- In every run the held-out structure is 11.7-14 A, the level of the one-fixed-code ablation
+  (12.0 A); local error stays at 1.30-1.41 A against 0.60 A with true codes.
 - Not computed: the accuracy obtainable from the amino-acid type alone.
 
-Command for the running run: see the header of `train_gen.py`. Log:
-`/Users/deepshah/workspace/tmp/2026-12-15_qvae_gen_d6_t03_more.log`.
+Command for the last run: see the header of `train_gen.py` (with `--width 256 --depth 6 --heads 8
+--t_target 0.3`). Log: `/Users/deepshah/workspace/tmp/2026-12-15_qvae_gen_d6_t03_more.log`.
+
+### Structure-only qVAE, 256 entries (`K256_noesm_gfape`), stopped by the user at step 54,300
+
+Changes from `full_K768` (all the user's, 2026-12-15): K = 256; the decoder gets **no ESM-2** (codes
+only, so the codes must carry residue identity); trained on the combined 16,361 proteins
+(`--extra data/more`); the all-frames FAPE is replaced by **global FAPE** (mean atom distance in the
+first-residue frame, uncapped, `geom.fape_global`) plus **self FAPE** (each residue's own atoms in
+its own frame, `geom.fape_self`). Local loss, KL and usage terms unchanged. 21.5M parameters.
+
+```
+python -u train.py --name K256_noesm_gfape --K 256 --no_esm --extra data/more --fape_global \
+  --fape_w 0.005 --saturate --anneal --patience 6 --soft_steps 3600 --steps 400000 --bs 32 --eval_every 1000
+```
+
+**The global FAPE weight had to be 0.005.** At weight 1 (`_v1_collapsed`) the dictionary collapsed
+to 1 entry by step 2,000; at 0.1 (`_v2_w01_collapsed`) to 2-5 entries, with a blow-up to 28 A at
+step 5,000. Measured gradient size per term at unit weight, fresh model, one batch: old all-frames
+FAPE 9.5, local loss 51, self FAPE 142, **global FAPE 3,491** (the chain composition gives every
+residue a lever arm on all later atoms, and nothing caps or averages it). Gradients are clipped to a
+fixed total, so the global term was nearly the whole update. At 0.005 the dictionary formed normally.
+
+Held-out proteins (99), hard codes:
+
+| Step | Rate | All-atom RMSD (A) | Median (A) | Global FAPE (A) | Local error (A) | Self FAPE (A) | Chi-1 | Entries used / effective |
+|---|---|---|---|---|---|---|---|---|
+| 2,000 (soft) | 3e-4 | 14.95 | 13.76 | 28.8 | 1.03 | 0.83 | 38% | 98 / 42 |
+| 6,000 | 3e-4 | 9.99 | 9.69 | 17.9 | 0.61 | 0.48 | 69% | 251 / 189 |
+| 12,000 | 3e-4 | 8.31 | 8.32 | 14.6 | 0.51 | 0.35 | 86% | 256 / 220 |
+| 20,000 | 3e-4 | 7.45 | 7.06 | 13.1 | 0.50 | 0.33 | 86% | 256 / 224 |
+| 34,000 | 3e-4 | 6.31 | 5.94 | 11.2 | 0.47 | 0.30 | 88% | 256 / 228 |
+| 40,000 | halved to 1.5e-4 | 6.69 | 6.48 | 12.0 | 0.48 | 0.31 | 87% | |
+| 48,000 (best, `best.pt`) | 1.5e-4 | **5.83** | 5.47 | 10.8 | 0.47 | 0.30 | 87% | 256 / 228 |
+| 54,000 (last checkpoint) | halved to 7.5e-5 | 5.85 | 5.32 | 10.9 | 0.47 | 0.30 | 87% | 256 / 227 |
+| `full_K768`, final | | 4.04 | 3.57 | | 0.60 | | 65% | 629 / 381 of 768 |
+
+- **Per residue it beats `full_K768`**, from codes alone: local error 0.47 A against 0.60 A, chi-1
+  87% against 65%, every entry in use.
+- **The whole chain is about 1.8 A worse** (5.8 A against 4.04 A) and was moving by tenths of an
+  angstrom per halving when stopped.
+- **No overfitting**: at step 54,000 training local error 0.45 A (held-out 0.47), training global
+  FAPE 10.3 A (held-out 10.9). The limit is what the model can fit, not generalisation.
+- **Raising the global weight later did not help** (`K256_noesm_gfape_w03`: from the step-20,000
+  checkpoint with `--fape_w 0.03 --hard_only`, 8,000 steps): 6.78 A against 6.67 A for the original
+  at the same point, with slightly worse per-residue numbers. No collapse.
+- Not tested: whether the global shortfall comes from K = 256, from removing ESM-2, or from the
+  loss change (three changes were made at once). The generator has not been retrained on these codes.
+
+Logs: `/Users/deepshah/workspace/tmp/2026-12-15_qvae_K256_noesm_gfape*.log`.
 
 ### Bucket list (not started; nothing here runs without the user)
 

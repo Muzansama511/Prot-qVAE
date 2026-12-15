@@ -16,6 +16,8 @@ Index:
   local_loss     mean per-atom distance in the previous residue's frame
   huber_loss     Huber loss on local coordinates (the stage 2 regression loss)
   fape           frame-aligned point error over all residue pairs, capped
+  fape_global    mean per-atom distance in the global (first-residue) frame only, not capped
+  fape_self      mean per-atom distance of each residue's own atoms in that residue's own frame
 """
 import torch
 import torch.nn.functional as F
@@ -127,3 +129,25 @@ def fape(pred_glob, true_glob, atom_mask, resolved, clamp=10.0):
     d = torch.sqrt((xp - xt).pow(2).sum(-1) + 1e-6).clamp(max=clamp)
     w = resolved[:, :, None].float() * atom_mask.reshape(B, 1, L * 14).float()
     return (d * w).sum() / w.sum().clamp(min=1)
+
+
+def fape_global(pred_glob, true_glob, atom_mask):
+    """Frame-aligned point error with a single frame, the global one. Both structures (B, L, 14, 3)
+    are already expressed in the frame of the first resolved residue (true: data.load's `glob`;
+    predicted: compose), so this is the mean distance (Angstrom) between predicted and true atoms
+    over atoms present in atom_mask (B, L, 14). Not capped, so an atom far from its place still pulls.
+    Returns a scalar."""
+    d = torch.sqrt((pred_glob - true_glob).pow(2).sum(-1) + 1e-6)
+    return (d * atom_mask).sum() / atom_mask.sum().clamp(min=1)
+
+
+def fape_self(pred, true, atom_mask):
+    """Per-residue frame-aligned point error over the residue's own atoms. Each residue's 14 atoms
+    are expressed in that residue's own frame (built from its own N, CA, C; predicted frame for the
+    prediction, true frame for the truth) and the mean distance (Angstrom) over atoms present in
+    atom_mask is returned. pred, true (B, L, 14, 3) may be in any frame (local or global): the result
+    does not depend on where the residue sits, only on its internal geometry. Returns a scalar."""
+    Rp, tp = frames(pred[:, :, 0], pred[:, :, 1], pred[:, :, 2])
+    Rt, tt = frames(true[:, :, 0], true[:, :, 1], true[:, :, 2])
+    d = torch.sqrt((to_local(pred, Rp, tp) - to_local(true, Rt, tt)).pow(2).sum(-1) + 1e-6)
+    return (d * atom_mask).sum() / atom_mask.sum().clamp(min=1)
