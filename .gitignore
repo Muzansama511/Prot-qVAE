@@ -1,6 +1,6 @@
 # Local figures
 plots/
-
+runs/
 # Python bytecode
 __pycache__/
 *.pyc
