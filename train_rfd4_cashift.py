@@ -17,6 +17,28 @@ from rfd4_cashift import CAShiftAutoEncoder, ca_shift_losses
 from rfd4_vq import batch_of, load_pretrained_ae
 
 CKPT = "/home/dshah/.cache/opencode/models/rfd4_proteina_ae-ema.ckpt"
+RFD4_REPO = "/home/dshah/RFD4-Proteina"
+
+
+def cfg_ae_from_configs(nn_ae_path, train_cfg_path):
+    """Build cfg_ae from RFD4-Proteina YAMLs when the pretrained checkpoint is unavailable.
+
+    Args:
+        nn_ae_path: architecture YAML (configs/nn_ae/*.yaml).
+        train_cfg_path: RFD4 training YAML; its `loss` block carries the AE loss weights.
+    Returns:
+        OmegaConf DictConfig with keys latent_z_dim, nn_ae and loss.
+    The root latent_z_dim resolves the ${..latent_z_dim} interpolation inside nn_ae; the
+    small-model overrides replace it afterwards.
+    """
+    from omegaconf import OmegaConf
+
+    return OmegaConf.create({
+        "latent_z_dim": 32,
+        "nn_ae": OmegaConf.load(nn_ae_path),
+        "loss": OmegaConf.load(train_cfg_path).loss,
+    })
+
 
 
 def save_checkpoint(model, args, step, name="cashift.ckpt"):
@@ -68,6 +90,10 @@ def main():
     p.add_argument("--save-every", type=int, default=0, help="0 saves only at the end")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--from-scratch", action="store_true", help="random-init AE (same architecture), do not load pretrained weights")
+    p.add_argument("--nn-ae-config", default=os.path.join(RFD4_REPO, "configs/nn_ae/nn_130m_unified.yaml"),
+                   help="architecture YAML used by --from-scratch when the checkpoint is missing")
+    p.add_argument("--train-config", default=os.path.join(RFD4_REPO, "configs/training_ae.yaml"),
+                   help="RFD4 training YAML whose loss block is used when the checkpoint is missing")
     p.add_argument("--train-size", type=int, default=0, help="0 uses full train split; otherwise train on this many proteins")
     p.add_argument("--model-scale", choices=["full", "small"], default="full",
                    help="full=original RFD4 AE (257M); small=drastically reduced for ~600k-token dataset")
@@ -89,8 +115,13 @@ def main():
         print(f"train={len(train_idx)} val={len(val_idx)} (no ESM)")
 
     if args.from_scratch:
-        ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-        cfg = ckpt["hyper_parameters"]["cfg_ae"]
+        if os.path.exists(args.ckpt):
+            ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+            cfg = ckpt["hyper_parameters"]["cfg_ae"]
+        else:
+            print(f"checkpoint {args.ckpt} not found; building cfg_ae from "
+                  f"{args.nn_ae_config} + {args.train_config}")
+            cfg = cfg_ae_from_configs(args.nn_ae_config, args.train_config)
         if args.model_scale == "small":
             from omegaconf import OmegaConf
             # resolve=False avoids unrelated custom interpolations (e.g. bucketize) in the full config.
