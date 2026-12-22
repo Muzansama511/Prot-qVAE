@@ -5,8 +5,9 @@ codebook-free, CA-masked autoencoder built on
 [RFD4-Proteina](https://github.com/RosettaCommons/RFD4-Proteina), trained on local Prot-qVAE
 atom14 data with no ESM-2.
 
-The first small model (3.68M parameters) reconstructs held-out protein C-alpha traces to
-**1.2-3.2 Å RMSD** and recovers **~99% of the sequence** after 20,000 steps on a single GTX 1650.
+A 3.68M-parameter model trained on the full 6,361-protein split reconstructs held-out proteins to
+**2.07 Å val FAPE**, with **all-atom RMSD 0.7-2.1 Å** and **~99% sequence recovery**. Going from
+1,000 to 6,361 training proteins alone cut val FAPE by **1.14 Å** at equal steps.
 
 ## The idea
 
@@ -21,8 +22,11 @@ trace. The model therefore reconstructs all atom37 positions from the latent *pl
 cumulative trace* - geometry the decoder has to commit to explicitly, one residue at a time.
 
 The structural objective is **FAPE** over backbone N/CA/C frames (all present atoms as points,
-clamped at 10 Å, in Å), together with RFD4's standard sequence cross-entropy, atom-presence BCE,
-a small KL term, and a 10x-weighted CA-shift L2.
+clamped at 10 Å, in Å), together with RFD4's sequence cross-entropy, atom-presence BCE, a small KL
+term, a 10x-weighted CA-shift L2, and a **residue-frame Huber** term: every present atom except CA
+is written in its residue's own backbone frame (N/CA/C, AF2 convention) and the Huber (δ = 1 Å)
+of the per-atom error is averaged. It is invariant to global pose and residue orientation, so it
+directly supervises side-chain and N/C/O geometry.
 
 ## Model and training
 
@@ -30,76 +34,94 @@ a small KL term, and a 10x-weighted CA-shift L2.
 |---|---|
 | Parameters | 3.68M (encoder + decoder + CA-shift head) |
 | Encoder / decoder | 4 layers, 128 dim, 4 heads, pair repr 64, latent 16 |
-| Data | local Prot-qVAE atom14, no ESM; 1,000-protein seeded subset of the 6,361 train split; 99 val |
-| Schedule | 20,000 steps, batch 2 x grad-accum 8, AdamW lr 1e-4 |
-| Hardware | GTX 1650 (4 GB), ~4 h |
+| Data | local Prot-qVAE atom14, no ESM; full 6,361-protein train split; 99 val |
+| Schedule | 60,000 steps, batch 2 x grad-accum 8, AdamW lr 1e-4 |
+| Hardware | GTX 1650 (4 GB), ~13 h |
 
-## Results so far
+## Results
 
-Held-out proteins (99), step 20,000:
+### Data scale is the biggest lever
 
-- **val FAPE 3.73 Å** (from 7.85 Å at step 1,000), train FAPE 1.70 Å
-- sequence recovery ~99%, atom-presence BCE ~0.0002
-- CA RMSD on five sampled val proteins (Kabsch-aligned): **1.25 - 3.23 Å**
+Val FAPE (99 held-out proteins) at equal training (20k steps):
 
-| protein | PDB | residues | CA RMSD (Å) | CA-CA bond ratio (pred/GT) |
-|---|---|---|---|---|
-| 1 | 4I16 | 90 | 1.71 | 0.93 |
-| 2 | 4F2E | 98 | 2.16 | 1.02 |
-| 3 | 6LUO | 95 | 3.23 | 1.00 |
-| 4 | 5YLG | 47 | 1.38 | 0.96 |
-| 5 | 7RJF | 47 | 1.25 | 0.98 |
+| train proteins | 1,000 | 6,361 |
+|---|---|---|
+| val FAPE (Å) | 3.730 | **2.586** |
 
-![training progress](docs/figures/cashift_step20000_progress.png)
+The 1k model was overfitting (train FAPE 1.70 Å vs val 3.73 Å). With 6.3x more proteins the
+train/val gap collapses to ~0.2 Å - the model becomes data-limited, not memorisation-limited.
 
-![FAPE train vs val](docs/figures/cashift_fape_train_val_overlay.png)
+![data scale](docs/figures/cashift_data_scale.png)
 
-Validation FAPE is still falling at the last checkpoint; it lags training FAPE by about 2.0 Å,
-the expected generalisation gap for a 3.7M model on a 1,000-protein subset.
+### The 6k run, trained to 60k steps
 
-### Reconstructions
+| step | 20k | 30k | 40k | 50k | 60k |
+|---|---|---|---|---|---|
+| val FAPE (Å) | 2.586 | 2.231 | 2.137 | 2.118 | **2.072** |
 
-CA traces from the final checkpoint, ground truth in tan and prediction in blue, two views per
-protein (depth-cued, Chimera-style):
+Most of the remaining gain arrives before step 40k; after that the curve flattens.
+At step 60k: `local_huber` 0.055 (1k baseline: 0.240), sequence recovery 99.4%,
+atom-presence BCE 0.0003.
 
-![CA trace reconstructions](docs/figures/chimera_style_3d.png)
+![training progress](docs/figures/cashift_full_step60000_progress.png)
 
-One protein in 2D with its per-bond lengths (blue GT, red prediction):
+![FAPE train vs val](docs/figures/cashift_full_fape_train_val_overlay.png)
 
-![7RJF overlay](docs/figures/protein5_val80_overlay.png)
+### All-atom reconstructions (step 60k)
+
+All-atom RMSD after CA alignment on five sampled val proteins:
+
+| protein | PDB | residues | all-atom (Å) | backbone (Å) | side-chain (Å) |
+|---|---|---|---|---|---|
+| 1 | 4I16 | 90 | 1.30 | 1.31 | 1.30 |
+| 2 | 4F2E | 98 | 1.85 | 1.86 | 1.84 |
+| 3 | 6LUO | 95 | 2.12 | 2.10 | 2.14 |
+| 4 | 5YLG | 47 | 0.84 | 0.86 | 0.82 |
+| 5 | 7RJF | 47 | 0.70 | 0.69 | 0.70 |
+
+Side chains are now as accurate as the backbone (1k baseline averaged 2.06 Å all-atom on the
+same proteins).
+
+Full-atom reconstruction, ground truth in tan and prediction in blue, two views (depth-cued,
+Chimera-style):
+
+![all-atom 3D](docs/figures/allatom_3d_6k.png)
+
+One protein in 2D with its per-residue side-chain error:
+
+![7RJF all-atom overlay](docs/figures/protein5_val80_allatom_overlay.png)
 
 ## What does not work yet
 
-- **CA-CA bonds are slightly short on some proteins** (mean ratio 0.93-1.02): the L2 shift head
-  regresses to the mean vector, which shrinks bond lengths. Not yet corrected.
-- **Overfitting to the 1k subset**: train FAPE 1.70 Å against 3.73 Å on held-out proteins.
-- **Full atom37 output is much noisier than the CA trace** (backbone RMSD several Å); the trace
-  is what the model has really learned so far.
-- Only the CA trace is compared against ground truth in the figures; side chains are not
-  evaluated yet.
+- **CA-CA bonds are still slightly short** (mean ratio 0.93-0.98 on some proteins): the L2 shift
+  head regresses to the mean vector, which shrinks bond lengths.
+- **Diminishing returns**: val FAPE barely moves after step 40k, so more steps are no longer the
+  lever.
+- **Latent is unexamined**: no PCA/UMAP, sampling or interpolation study yet.
+- **Small evaluation samples**: all-atom RMSDs are over five val proteins; no lDDT or
+  side-chain-specific metrics yet.
+- The pretrained RFD4 AE checkpoint was lost with `~/.cache`; no fine-tuning comparison is
+  possible until it is downloaded again.
 
 ## Next steps
 
-1. **Fix the bond shrinkage** - predict direction and length separately, or train the shift with
-   a length-aware loss, and re-check the bond statistics.
-2. **Scale up** - the full 6,361-protein train split, a wider model, and longer training; watch
-   val FAPE rather than train FAPE.
-3. **Fine-tune instead of training from scratch** - the pretrained RFD4 AE checkpoint was lost
-   with `~/.cache`; download it again and store it on `/mnt/d` (see `AGENTS.md`), then compare
-   against this from-scratch baseline.
-4. **Latent analysis** - PCA/UMAP of the 16-d latent, sampling from the prior, and checking that
-   the latent carries fold information.
-5. **Full-atom evaluation** - lDDT, all-atom RMSD and side-chain accuracy, to compare against the
-   earlier qVAE baseline.
+1. **Grow the model** - the 6k data no longer overfits a 3.68M model, so a wider/deeper "small"
+   config (or more layers) is the next lever, judged on val FAPE.
+2. **Fix the bond shrinkage** - predict direction and length separately, or normalise step
+   lengths, and re-check the bond statistics.
+3. **Latent analysis** - PCA/UMAP of the 16-d latent, prior sampling and interpolation between
+   folds.
+4. **Full-atom metrics** - lDDT, side-chain chi-angle accuracy, and a full 99-protein
+   all-atom evaluation.
+5. **Fine-tune from the pretrained AE** once its checkpoint is restored (stored on `/mnt/d`).
 
 ## Reproducing
 
-- Environment: micromamba env `protqvae` (Python 3.12) built from `requirements.txt`, plus
-  `rfd4-proteina` installed from a clone of the RFD4-Proteina repository.
-- Train + rebuild every figure: `runs/launch_small_retrain.sh`.
-- Weights and logs: `/mnt/d/model_weights/protqvae/rfd4_cashift_scratch_fape_1k_small/`
-  (symlinked at `runs/rfd4_cashift_scratch_fape_1k_small`); a record of the layout is in
-  `runs/README.md`.
+- Environment: micromamba env `protqvae` (Python 3.12) from `requirements.txt`, plus
+  `rfd4-proteina` installed from a clone of the RFD4-Proteina repository, with a torch build
+  matching the local CUDA driver (`+cu126` here).
+- Launch scripts and a record of every run: `runs/` (`runs/README.md`); weights, logs and
+  checkpoints: `/mnt/d/model_weights/protqvae/`.
 - All live figures are in `plots/` (gitignored); the ones shown here are copies in
   `docs/figures/`.
 - The earlier qVAE work and its measurements are in `READMEOLD.md` (gitignored).
