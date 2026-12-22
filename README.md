@@ -7,7 +7,7 @@ atom14 data with no ESM-2.
 
 A 3.68M-parameter model trained on the full 6,361-protein split reconstructs held-out proteins to
 **2.07 Å val FAPE**, with **all-atom RMSD 0.7-2.1 Å** and **~99% sequence recovery**. Going from
-1,000 to 6,361 training proteins alone cut val FAPE by **1.14 Å** at equal steps.
+1,000 to 6,361 training proteins alone cut val FAPE by **1.11 Å** at equal steps.
 
 ## The idea
 
@@ -42,13 +42,13 @@ directly supervises side-chain and N/C/O geometry.
 
 ### Data scale is the biggest lever
 
-Val FAPE (99 held-out proteins) at equal training (20k steps):
+Val FAPE (99 held-out proteins) at equal training (20k steps, same loss):
 
 | train proteins | 1,000 | 6,361 |
 |---|---|---|
-| val FAPE (Å) | 3.730 | **2.586** |
+| val FAPE (Å) | 3.697 | **2.586** |
 
-The 1k model was overfitting (train FAPE 1.70 Å vs val 3.73 Å). With 6.3x more proteins the
+The 1k model was overfitting (train FAPE 1.60 Å vs val 3.70 Å). With 6.3x more proteins the
 train/val gap collapses to ~0.2 Å - the model becomes data-limited, not memorisation-limited.
 
 ![data scale](docs/figures/cashift_data_scale.png)
