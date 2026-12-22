@@ -107,8 +107,41 @@ def backbone_fape(pred_nm, true_nm, atom_mask, residue_mask, clamp_ang=10.0, eps
     return err  # [b], Angstrom
 
 
-def ca_shift_losses(model, batch, ca_shift_weight=10.0, atom_permutation=False, deterministic=False):
-    """RFD4 decoder losses on the rebuilt CA trace plus the upweighted CA-shift loss."""
+def local_huber(pred_nm, true_nm, atom_mask, residue_mask, delta_ang=1.0, eps=1e-8):
+    """Huber (delta in Å) on all atoms, each expressed in its residue's backbone frame.
+
+    Args:
+        pred_nm, true_nm: [b, n, 37, 3] coordinates in nm.
+        atom_mask: [b, n, 37] bool, atoms present in the true structure.
+        residue_mask: [b, n] bool, supervised residues.
+        delta_ang: Huber transition point in Å.
+    Returns:
+        Scalar mean Huber over selected atoms.
+    Both structures are written in their own residue frame (N, CA, C, AF2 convention), so the
+    loss is invariant to global pose and to residue orientation. CA is excluded (it is the frame
+    origin and is already supervised by the CA-shift loss); N, C, O and the side chains carry
+    the error.
+    """
+    frame_ok = residue_mask & atom_mask[..., 0] & atom_mask[..., 1] & atom_mask[..., 2]
+    R_p, t_p = _rigid_from_3_points(pred_nm[..., 0, :], pred_nm[..., 1, :], pred_nm[..., 2, :], eps=eps)
+    R_t, t_t = _rigid_from_3_points(true_nm[..., 0, :], true_nm[..., 1, :], true_nm[..., 2, :], eps=eps)
+    p_local = torch.einsum("bnij,bnaj->bnai", R_p.transpose(-1, -2), pred_nm - t_p[:, :, None, :])
+    t_local = torch.einsum("bnij,bnaj->bnai", R_t.transpose(-1, -2), true_nm - t_t[:, :, None, :])
+    err = (p_local - t_local).norm(dim=-1) * 10.0  # nm -> Å
+    sel = atom_mask & frame_ok[..., None]
+    sel = sel.clone()
+    sel[..., 1] = False  # CA: already supervised by the shift loss
+    huber = torch.where(err <= delta_ang, 0.5 * err.square(), delta_ang * (err - 0.5 * delta_ang))
+    return (huber * sel).sum() / sel.sum().clamp(min=1)
+
+
+def ca_shift_losses(model, batch, ca_shift_weight=10.0, local_weight=1.0, local_delta=1.0,
+                    atom_permutation=False, deterministic=False):
+    """RFD4 decoder losses on the rebuilt CA trace, the upweighted CA-shift loss and a local Huber.
+
+    The local Huber (delta in Angstrom) is computed on every present atom expressed in its
+    residue's own backbone frame, averaged over atoms.
+    """
     enc, dec, pred_shift, true_shift, shift_mask, true_ca = model(batch, deterministic=deterministic)
     mask = compute_ae_supervision_mask(batch)
     cfg = model.ae.cfg_ae.loss
@@ -162,14 +195,23 @@ def ca_shift_losses(model, batch, ca_shift_weight=10.0, atom_permutation=False, 
 
     shift_err = (pred_shift - true_shift).square().mean(-1)
     shift_loss = (shift_err * shift_mask).sum() / shift_mask.sum().clamp(min=1)
+
+    # Residue-frame Huber over all atoms except CA (N, C, O and side chains).
+    loc_loss = local_huber(
+        dec["coors_nm"], target_batch["coords_nm"], target_batch["atom37_mask"], mask,
+        delta_ang=local_delta,
+    )
+
     total = (losses["kl_w"].mean() + losses["ce_seq"].mean() + losses["atom_presence_bce"].mean()
-             + losses["fape_ang"].mean() + ca_shift_weight * shift_loss)
+             + losses["fape_ang"].mean() + ca_shift_weight * shift_loss
+             + local_weight * loc_loss)
 
     metrics = {
         "loss": float(total.detach()),
         "kl_w": float(losses["kl_w"].mean().detach()),
         "fape_ang": float(losses["fape_ang"].mean().detach()),
         "ca_shift_l2": float(shift_loss.detach()),
+        "local_huber": float(loc_loss.detach()),
         "struct_l2": float(losses["struct_l2"].mean().detach()),
         "ce_seq": float(losses["ce_seq"].mean().detach()),
         "atom_presence_bce": float(losses["atom_presence_bce"].mean().detach()),

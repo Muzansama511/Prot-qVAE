@@ -49,6 +49,8 @@ def save_checkpoint(model, args, step, name="cashift.ckpt"):
         {
             "step": step,
             "ca_shift_weight": args.ca_shift_weight,
+            "local_weight": args.local_weight,
+            "local_delta": args.local_delta,
             "encoder": model.ae.encoder.state_dict(),
             "decoder": model.ae.decoder.state_dict(),
             "ca_shift": model.ca_shift_linear.state_dict(),
@@ -60,14 +62,16 @@ def save_checkpoint(model, args, step, name="cashift.ckpt"):
 
 
 @torch.no_grad()
-def evaluate(model, d, idx, device, batch_size, max_batches, ca_shift_weight):
+def evaluate(model, d, idx, device, batch_size, max_batches, ca_shift_weight, local_weight=1.0,
+             local_delta=1.0):
     """Average validation metrics over a fixed subset."""
     model.eval()
     sums, n = {}, 0
     for start in range(0, min(len(idx), batch_size * max_batches), batch_size):
         batch = batch_of(d, idx[start : start + batch_size], device)
         _, metrics = ca_shift_losses(
-            model, batch, ca_shift_weight=ca_shift_weight, deterministic=True
+            model, batch, ca_shift_weight=ca_shift_weight, local_weight=local_weight,
+            local_delta=local_delta, deterministic=True
         )
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -85,6 +89,10 @@ def main():
     p.add_argument("--grad-accum", type=int, default=1, help="micro-batches per optimizer step")
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--ca-shift-weight", type=float, default=10.0)
+    p.add_argument("--local-weight", type=float, default=1.0,
+                   help="weight of the residue-frame Huber term (all atoms except CA)")
+    p.add_argument("--local-delta", type=float, default=1.0,
+                   help="Huber delta in Angstrom for the residue-frame term")
     p.add_argument("--val-batches", type=int, default=2)
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--save-every", type=int, default=0, help="0 saves only at the end")
@@ -176,7 +184,8 @@ def main():
     model.train()
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0, foreach=False)
 
-    base = evaluate(model, d, val_idx, dev, args.batch_size, args.val_batches, args.ca_shift_weight)
+    base = evaluate(model, d, val_idx, dev, args.batch_size, args.val_batches, args.ca_shift_weight,
+                    args.local_weight, args.local_delta)
     print("before:", " ".join(f"{k}={v:.4f}" for k, v in base.items()))
 
     model.train()
@@ -187,7 +196,9 @@ def main():
             sel = torch.randint(0, len(train_idx), (args.batch_size,))
             batch = batch_of(d, train_idx[sel], dev)
             loss, part = ca_shift_losses(
-                model, batch, ca_shift_weight=args.ca_shift_weight, deterministic=True
+                model, batch, ca_shift_weight=args.ca_shift_weight,
+                local_weight=args.local_weight, local_delta=args.local_delta,
+                deterministic=True
             )
             (loss / args.grad_accum).backward()
             for key, value in part.items():
@@ -201,7 +212,8 @@ def main():
             path = save_checkpoint(model, args, step, name=f"cashift_step{step}.ckpt")
             print(f"saved {path}")
 
-    val = evaluate(model, d, val_idx, dev, args.batch_size, args.val_batches, args.ca_shift_weight)
+    val = evaluate(model, d, val_idx, dev, args.batch_size, args.val_batches, args.ca_shift_weight,
+                   args.local_weight, args.local_delta)
     print("after: ", " ".join(f"{k}={v:.4f}" for k, v in val.items()))
 
     final_step = max(start_step, args.steps)
