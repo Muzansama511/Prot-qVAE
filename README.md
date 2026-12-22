@@ -91,13 +91,26 @@ One protein in 2D with its per-residue side-chain error:
 
 ![7RJF all-atom overlay](docs/figures/protein5_val80_allatom_overlay.png)
 
+### Latent space
+
+Per-residue latents of all 6,460 train+val proteins (610,414 resolved residues, 16-d), from the
+60k checkpoint, colored by amino acid. UMAP separates every residue type into its own island;
+the linear view (PCA) does not: two components explain only 38% of the variance and the dominant
+type per cell is pure speckle, so the type structure is strongly non-linear and spread over all
+16 dimensions.
+
+![latent UMAP](docs/figures/rfd4_cashift_latent_umap.png)
+
+![latent PCA](docs/figures/rfd4_cashift_latent_pca.png)
+
 ## What does not work yet
 
 - **CA-CA bonds are still slightly short** (mean ratio 0.93-0.98 on some proteins): the L2 shift
   head regresses to the mean vector, which shrinks bond lengths.
 - **Diminishing returns**: val FAPE barely moves after step 40k, so more steps are no longer the
   lever.
-- **Latent is unexamined**: no PCA/UMAP, sampling or interpolation study yet.
+- **Latent analysis is shallow**: UMAP/PCA show clean residue-type clustering, but there is no
+  sampling, interpolation or per-type sub-cluster study yet.
 - **Small evaluation samples**: all-atom RMSDs are over five val proteins; no lDDT or
   side-chain-specific metrics yet.
 - The pretrained RFD4 AE checkpoint was lost with `~/.cache`; no fine-tuning comparison is
@@ -109,8 +122,8 @@ One protein in 2D with its per-residue side-chain error:
    config (or more layers) is the next lever, judged on val FAPE.
 2. **Fix the bond shrinkage** - predict direction and length separately, or normalise step
    lengths, and re-check the bond statistics.
-3. **Latent analysis** - PCA/UMAP of the 16-d latent, prior sampling and interpolation between
-   folds.
+3. **Latent sampling and interpolation** - draw from the prior and interpolate between proteins;
+   understand the sub-clusters inside residue types (UMAP and PCA are already done).
 4. **Full-atom metrics** - lDDT, side-chain chi-angle accuracy, and a full 99-protein
    all-atom evaluation.
 5. **Fine-tune from the pretrained AE** once its checkpoint is restored (stored on `/mnt/d`).
