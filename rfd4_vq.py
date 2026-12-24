@@ -11,6 +11,8 @@ Functions/classes:
   VQCodebook        k=512 nearest-centroid quantiser with straight-through gradient
   VQAutoEncoder     pretrained RFD4 encoder + codebook + decoder, with RFD4 losses
 """
+import math
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -68,6 +70,9 @@ def batch_of(d, idx, dev="cpu"):
         rtype[b, :n] = torch.from_numpy(rt)
     pad = d["pad"][idx]
     resolved = d["resolved"][idx]
+    if "esm" in d:
+        # Per-residue ESM-2 embeddings for the ESM-translator encoder (float16 on CPU).
+        esm = d["esm"][idx]
     # Elements are atomic numbers in the occupied atom37 slots.
     element = torch.zeros(B, L, 37, dtype=torch.long)
     for name in set(VOCAB.tokens.tolist()):
@@ -100,6 +105,8 @@ def batch_of(d, idx, dev="cpu"):
         "token_bond_path_length": path,
         "ca_coors_nm": coords[:, :, 1] / 10.0,
     }
+    if "esm" in d:
+        batch["esm"] = esm
     return {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in batch.items()}
 
 
@@ -175,25 +182,44 @@ class VQCodebook(torch.nn.Module):
         p = counts / counts.sum().clamp(min=1)
         return int((counts > 0).sum()), float(torch.exp(-(p[p > 0] * p[p > 0].log()).sum()))
 
+    def balance(self, z, mask, temp=0.1):
+        """Local usage-balancing auxiliary loss: KL(batch code distribution || uniform).
+
+        Nearest-centroid assignment is non-differentiable, so the batch code distribution is
+        estimated by a temperature-soft assignment over negative distances to the EMA centroids.
+        The gradient flows to the encoder latents only (centroids stay EMA-controlled), pushing
+        them to spread over under-used codes and preventing early codebook collapse.
+        """
+        zf = z.float().reshape(-1, self.dim)[mask.reshape(-1)]
+        if zf.numel() == 0:
+            return z.sum() * 0.0
+        cent = self.centroids.float().detach()  # EMA centroid update is separate
+        probs = torch.softmax(-torch.cdist(zf, cent) / max(temp, 1e-6), dim=-1)
+        qbar = probs.mean(0)
+        return (qbar * (qbar.clamp_min(1e-9).log() + math.log(self.k))).sum()
+
     @torch.no_grad()
     def ema_update(self, z, idx, mask, eps=1e-5):
         """VQ-VAE-2 EMA centroid update over the masked tokens of one batch.
 
         Args:
             z: [b, n, dim] encoder means; idx: [b, n] code indices; mask: [b, n] supervised tokens.
-        Moves each centroid toward the mean of the latents assigned to it, with Laplace
-        smoothing so unused codes decay instead of blowing up.
+        Moves each centroid toward the mean of the latents assigned to it. Unused centroids
+        keep their previous value (their decayed cluster_size and ema_sum are both negligible,
+        so a Laplace-smoothed denominator would collapse them toward zero and poison the
+        balancing soft assignment).
         """
         z = z.detach().reshape(-1, self.dim)[mask.reshape(-1)]
         idx = idx.reshape(-1)[mask.reshape(-1)]
         onehot = torch.nn.functional.one_hot(idx, self.k).to(z.dtype)
         counts = onehot.sum(0)
         sums = onehot.T @ z
+        prev = self.centroids.data.clone()
         self.cluster_size.mul_(self.decay).add_(counts, alpha=1 - self.decay)
         self.ema_sum.mul_(self.decay).add_(sums, alpha=1 - self.decay)
-        total = self.cluster_size.sum()
-        size = (self.cluster_size + eps) / (total + self.k * eps) * total
-        self.centroids.data.copy_(self.ema_sum / size[:, None])
+        active = (counts > 0) | (self.cluster_size > eps)
+        new = self.ema_sum / self.cluster_size.clamp_min(eps)[:, None]
+        self.centroids.data.copy_(torch.where(active[:, None], new, prev))
 
 
 def load_pretrained_ae(ckpt_path, store_dir="/tmp/opencode/rfd4_vq_ae"):

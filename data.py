@@ -71,7 +71,8 @@ def load(max_ca_rmsd=0.2, with_esm=True):
     d = dict(local=local, glob=glob, mask=mask, resolved=resolved, pad=pad, aatype=aatype, gap=gap,
              keep=keep, split=z["split"], ids=z["ids"])
     if with_esm:
-        e = np.load(ESM)
+        # The .npz is uncompressed, so mmap avoids holding a second 1.6 GB copy while padding.
+        e = np.load(ESM, mmap_mode="r")
         eo = e["offsets"]
         assert (eo == off).all(), "ESM and atom14 residue offsets differ"
         emb = torch.zeros(n, LMAX, 1280, dtype=torch.float16)
@@ -80,6 +81,41 @@ def load(max_ca_rmsd=0.2, with_esm=True):
             emb[i, : eo[i + 1] - eo[i]] = torch.from_numpy(raw[eo[i]:eo[i + 1]])
         d["esm"] = emb
     return d
+
+
+def load_subset(indices, max_ca_rmsd=0.2):
+    """Load only the given global protein indices (for memory-light evaluation/generation).
+
+    Returns the same keys batch_of() needs as load(), with arrays indexed locally 0..len(indices)-1.
+    No ESM embeddings are loaded here.
+    """
+    z = np.load(ATOM14, allow_pickle=True)
+    off = z["offsets"]
+    indices = np.asarray(indices, dtype=np.int64)
+    n = len(indices)
+    xyz = torch.zeros(n, LMAX, 14, 3)
+    mask = torch.zeros(n, LMAX, 14, dtype=torch.bool)
+    aatype = torch.full((n, LMAX), 20, dtype=torch.long)
+    pad = torch.zeros(n, LMAX, dtype=torch.bool)
+    for row, i in enumerate(indices):
+        L = off[i + 1] - off[i]
+        xyz[row, :L] = torch.from_numpy(z["xyz"][off[i]:off[i + 1]])
+        mask[row, :L] = torch.from_numpy(z["mask"][off[i]:off[i + 1]])
+        a = torch.from_numpy(z["aatype"][off[i]:off[i + 1]].astype(np.int64))
+        aatype[row, :L] = torch.where(a < 0, torch.tensor(20), a)
+        pad[row, :L] = True
+    resolved = mask[:, :, :3].all(-1)
+    mask = mask & resolved[..., None]
+
+    # Same global-frame coordinates as load(); the model only consumes batch["glob"].
+    R, t = geom.frames(xyz[:, :, 0], xyz[:, :, 1], xyz[:, :, 2])
+    first = resolved.float().argmax(1)
+    R0 = R[torch.arange(n), first]
+    t0 = t[torch.arange(n), first]
+    glob = geom.to_local(xyz.reshape(n, LMAX * 14, 3), R0, t0).reshape(n, LMAX, 14, 3)
+    glob = glob * mask[..., None]
+    return dict(glob=glob, mask=mask, resolved=resolved, pad=pad, aatype=aatype,
+                ids=z["ids"][indices], source_index=indices)
 
 
 def load_all(extra="", max_ca_rmsd=0.2, with_esm=True):

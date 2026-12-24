@@ -145,11 +145,13 @@ def local_huber(pred_nm, true_nm, atom_mask, residue_mask, delta_ang=1.0, eps=1e
 
 
 def ca_shift_losses(model, batch, ca_shift_weight=10.0, local_weight=1.0, local_delta=1.0,
-                    vq_beta=0.25, atom_permutation=False, deterministic=False):
+                    vq_beta=0.25, atom_permutation=False, deterministic=False,
+                    balance_weight=0.0, balance_temp=0.1):
     """RFD4 decoder losses on the rebuilt CA trace, the upweighted CA-shift loss and a local Huber.
 
     The local Huber (delta in Angstrom) is computed on every present atom expressed in its
-    residue's own backbone frame, averaged over atoms.
+    residue's own backbone frame, averaged over atoms. When a VQ codebook is present,
+    balance_weight adds a local code-usage KL(batch usage || uniform) auxiliary loss.
     """
     enc, dec, pred_shift, true_shift, shift_mask, true_ca = model(batch, deterministic=deterministic)
     mask = compute_ae_supervision_mask(batch)
@@ -228,6 +230,10 @@ def ca_shift_losses(model, batch, ca_shift_weight=10.0, local_weight=1.0, local_
         used, perplexity = model.codebook.usage(codes, mask)
         vq_extra = {"commit": float(commit.detach()), "codes_used": used,
                     "code_perplexity": float(perplexity)}
+        if balance_weight > 0:
+            bal = model.codebook.balance(enc["mean"], mask, temp=balance_temp)
+            total = total + balance_weight * bal
+            vq_extra["balance"] = float(bal.detach())
 
     metrics = {
         "loss": float(total.detach()),

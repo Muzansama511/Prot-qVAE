@@ -14,6 +14,7 @@ import torch
 
 import data
 from rfd4_cashift import CAShiftAutoEncoder, ca_shift_losses
+from rfd4_esm import build_esm_translator, inject_lora
 from rfd4_vq import batch_of, init_codebook, load_pretrained_ae
 
 CKPT = "/home/dshah/.cache/opencode/models/rfd4_proteina_ae-ema.ckpt"
@@ -56,6 +57,15 @@ def save_checkpoint(model, args, step, name="cashift.ckpt"):
             "ca_shift": model.ca_shift_linear.state_dict(),
             "cfg_ae": model.ae.cfg_ae,
             "codebook": model.codebook.state_dict() if model.codebook is not None else None,
+            "esm_encoder": bool(args.esm_encoder),
+            "esm_arch": args.esm_arch,
+            "esm_hidden": args.esm_hidden,
+            "esm_layers": args.esm_layers,
+            "esm_heads": args.esm_heads,
+            "lora_rank": args.lora_rank,
+            "lora_alpha": args.lora_alpha,
+            "balance_weight": args.balance_weight,
+            "balance_temp": args.balance_temp,
         },
         path,
     )
@@ -64,7 +74,7 @@ def save_checkpoint(model, args, step, name="cashift.ckpt"):
 
 @torch.no_grad()
 def evaluate(model, d, idx, device, batch_size, max_batches, ca_shift_weight, local_weight=1.0,
-             local_delta=1.0):
+             local_delta=1.0, balance_weight=0.0, balance_temp=0.1):
     """Average validation metrics over a fixed subset."""
     model.eval()
     sums, n = {}, 0
@@ -72,7 +82,8 @@ def evaluate(model, d, idx, device, batch_size, max_batches, ca_shift_weight, lo
         batch = batch_of(d, idx[start : start + batch_size], device)
         _, metrics = ca_shift_losses(
             model, batch, ca_shift_weight=ca_shift_weight, local_weight=local_weight,
-            local_delta=local_delta, deterministic=True
+            local_delta=local_delta, deterministic=True,
+            balance_weight=balance_weight, balance_temp=balance_temp
         )
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -95,7 +106,24 @@ def main():
     p.add_argument("--codebook-tokens", type=int, default=100000,
                    help="latent tokens used for the k-means codebook init (lower it for large codebooks)")
     p.add_argument("--vq-beta", type=float, default=0.25, help="commitment weight for the VQ codebook")
+    p.add_argument("--balance-weight", type=float, default=0.0,
+                   help="weight of the local code-usage balancing KL auxiliary loss (0 disables)")
+    p.add_argument("--balance-temp", type=float, default=0.1,
+                   help="distance temperature for the soft code assignment in the balancing loss")
     p.add_argument("--freeze-encoder", action="store_true", help="freeze the encoder (partially frozen qVAE)")
+    p.add_argument("--esm-encoder", action="store_true",
+                   help="replace the structure encoder with an ESM-2 -> latent translator (needs data/esm.npz)")
+    p.add_argument("--esm-arch", choices=["transformer", "mlp"], default="transformer",
+                   help="ESM translator architecture (transformer default; mlp for old checkpoints)")
+    p.add_argument("--esm-hidden", type=int, default=256,
+                   help="hidden/model dimension of the ESM translator")
+    p.add_argument("--esm-layers", type=int, default=4,
+                   help="number of transformer layers in the ESM translator")
+    p.add_argument("--esm-heads", type=int, default=4,
+                   help="number of attention heads in the ESM translator")
+    p.add_argument("--lora-rank", type=int, default=0,
+                   help="if >0, freeze the decoder and train only rank-r LoRA adapters on its Linears")
+    p.add_argument("--lora-alpha", type=float, default=16.0, help="LoRA scaling numerator (scaling = alpha/rank)")
     p.add_argument("--init-from", default="", help="load weights from a checkpoint but start the step counter at 0")
     p.add_argument("--local-weight", type=float, default=1.0,
                    help="weight of the residue-frame Huber term (all atoms except CA)")
@@ -121,14 +149,14 @@ def main():
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"device={dev} torch={torch.__version__}")
 
-    d = data.load(with_esm=False)
+    d = data.load(with_esm=args.esm_encoder)
     train_idx = data.split_index(d, "train")
     val_idx = data.split_index(d, "val")
     if args.train_size and 0 < args.train_size < len(train_idx):
         train_idx = train_idx[torch.randperm(len(train_idx))[:args.train_size]]
-        print(f"train subset={len(train_idx)} (from full train split, seeded) val={len(val_idx)} (no ESM)")
+        print(f"train subset={len(train_idx)} (from full train split, seeded) val={len(val_idx)} ({'with ESM' if args.esm_encoder else 'no ESM'})")
     else:
-        print(f"train={len(train_idx)} val={len(val_idx)} (no ESM)")
+        print(f"train={len(train_idx)} val={len(val_idx)} ({'with ESM' if args.esm_encoder else 'no ESM'})")
 
     if args.from_scratch:
         if os.path.exists(args.ckpt):
@@ -167,11 +195,22 @@ def main():
     else:
         ae, _ = load_pretrained_ae(args.ckpt, store_dir=os.path.join(args.out, "tmp_ae"))
         print("init=pretrained_rfd4_ae")
+    if args.esm_encoder:
+        ae.encoder = build_esm_translator(
+            args.esm_arch, in_dim=1280, latent_dim=ae.latent_dim,
+            hidden=args.esm_hidden, nlayers=args.esm_layers, nheads=args.esm_heads,
+        )
+        if args.esm_arch == "transformer":
+            print(f"encoder=ESMTransformerTranslator(1280 -> {args.esm_hidden}, "
+                  f"{args.esm_layers} layers, {args.esm_heads} heads -> {ae.latent_dim})")
+        else:
+            print(f"encoder=ESMTranslator MLP(1280 -> {args.esm_hidden} -> {ae.latent_dim})")
     model = CAShiftAutoEncoder(ae, n_codes=args.codes, ema_codes=args.ema_codebook).to(dev)
 
     if args.init_from:
         ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
-        model.ae.encoder.load_state_dict(ckpt["encoder"], strict=True)
+        if not args.esm_encoder:
+            model.ae.encoder.load_state_dict(ckpt["encoder"], strict=True)
         model.ae.decoder.load_state_dict(ckpt["decoder"], strict=True)
         model.ca_shift_linear.load_state_dict(ckpt["ca_shift"], strict=True)
         print(f"weights initialised from {args.init_from} (step counter starts at 0)")
@@ -179,13 +218,25 @@ def main():
         for p in model.ae.encoder.parameters():
             p.requires_grad_(False)
         print("encoder frozen")
+    if args.lora_rank > 0:
+        for p in model.ae.decoder.parameters():
+            p.requires_grad_(False)
+        n_lin = inject_lora(model.ae.decoder, args.lora_rank, args.lora_alpha)
+        print(f"decoder LoRA rank={args.lora_rank} alpha={args.lora_alpha} on {n_lin} linear layers")
     if model.codebook is not None:
         n = init_codebook(model, d, train_idx, dev, max_tokens=args.codebook_tokens, iters=10)
         print(f"codebook: k={args.codes}, k-means initialised on {n} latent tokens")
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     nparams = sum(p.numel() for p in trainable)
-    parts = ([] if args.freeze_encoder else ["encoder"]) + ["decoder", "ca_shift_head"]
+    parts = []
+    if not args.freeze_encoder:
+        parts.append("esm_translator" if args.esm_encoder else "encoder")
+    if args.lora_rank > 0:
+        parts.append("decoder_lora")
+    else:
+        parts.append("decoder")
+    parts.append("ca_shift_head")
     if args.codes and not args.ema_codebook:
         parts.append("codebook")
     print(f"params trainable={nparams/1e6:.2f}M ({nparams:,}) "
@@ -213,7 +264,7 @@ def main():
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0, foreach=False)
 
     base = evaluate(model, d, val_idx, dev, args.batch_size, args.val_batches, args.ca_shift_weight,
-                    args.local_weight, args.local_delta)
+                    args.local_weight, args.local_delta, args.balance_weight, args.balance_temp)
     print("before:", " ".join(f"{k}={v:.4f}" for k, v in base.items()))
 
     model.train()
@@ -226,7 +277,8 @@ def main():
             loss, part = ca_shift_losses(
                 model, batch, ca_shift_weight=args.ca_shift_weight,
                 local_weight=args.local_weight, local_delta=args.local_delta,
-                vq_beta=args.vq_beta, deterministic=True
+                vq_beta=args.vq_beta, deterministic=True,
+                balance_weight=args.balance_weight, balance_temp=args.balance_temp
             )
             (loss / args.grad_accum).backward()
             for key, value in part.items():
@@ -241,7 +293,7 @@ def main():
             print(f"saved {path}")
 
     val = evaluate(model, d, val_idx, dev, args.batch_size, args.val_batches, args.ca_shift_weight,
-                   args.local_weight, args.local_delta)
+                   args.local_weight, args.local_delta, args.balance_weight, args.balance_temp)
     print("after: ", " ".join(f"{k}={v:.4f}" for k, v in val.items()))
 
     final_step = max(start_step, args.steps)

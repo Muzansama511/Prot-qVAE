@@ -105,28 +105,67 @@ type per cell is pure speckle, so the type structure is strongly non-linear and 
 
 ### Quantized latent (VQ) experiments
 
-To test whether the 16-d continuous latent can be replaced by a discrete codebook, we froze the
-encoder of the 6k/60k checkpoint and fine-tuned only the decoder and CA-shift head for 20k steps
-from it. The codebook uses k-means++ initialisation, straight-through gradients, commitment
-weight 0.25 and VQ-VAE-2 EMA centroid updates (`--codes`, `--ema-codebook`). All variants stay
-far behind the continuous latent on the same 99-protein val split:
+To test whether the 16-d continuous latent can be replaced by a discrete codebook, we first froze
+the encoder of the 6k/60k checkpoint and fine-tuned only the decoder and CA-shift head for 20k
+steps. That leaves a clear gap to the continuous latent on the 99-protein val split. We then
+trained a **full qVAE from scratch** (trainable encoder + decoder, random init) with a 4096-entry
+k-means++ codebook, straight-through gradients, commitment weight 0.25 and VQ-VAE-2 EMA centroid
+updates. To prevent codebook collapse we added a local code-usage balancing loss
+(`KL(batch-average soft code distribution || uniform)`, weight 2.0, softmax temp 0.1) and fixed
+an EMA bug where Laplace smoothing shrank unused centroids to zero norm.
 
-| latent | val codes used | perplexity | seq rec | all-atom RMSD (Å) | val FAPE (Å) |
+| latent | val codes used | val perplexity* | seq rec | all-atom RMSD (Å) | val FAPE (Å) |
 |---|---|---|---|---|---|
 | continuous 16-d (60k checkpoint) | - | - | 0.989 | 0.7-2.1 | **2.07** |
 | VQ 64 (frozen encoder) | 64/64 | 42 | 0.46 | - | 8.56 |
-| VQ 512 + EMA | 512/512 | 227 | 0.91 | - | 7.83 |
-| VQ 4096 + EMA | 3246/4096 (79%) | 819 | 0.984 | 2.1-3.2 | 6.12 |
+| VQ 512 + EMA (frozen) | 512/512 | 227 | 0.91 | - | 7.83 |
+| VQ 4096 + EMA (frozen encoder) | 3,241/4,096 (79%) | 2,752 | 0.984 | 2.1-3.2 | 6.12 |
+| VQ 4096 + EMA (scratch encoder + balance aux) | 3,287/4,096 (80%) | 2,771 | 0.961 | 2.3-3.9 | 5.89 |
 
-More codes help monotonically, and 4096 codes keep the codebook healthy (commitment 0.25, no
-scale drift once the encoder is frozen), but even then quantization costs ~4 Å FAPE and doubles
-the all-atom error. The 20k fine-tune on VQ 4096 bottoms out around step 18k (6.10 Å). The
-practical bottleneck is that the 16-d continuous latent is too information-dense for a few
-codes; residual VQ (multiple code indices per residue) is the natural next test.
+*For the 4096 runs, code-level perplexity pooled over all 7,615 val residues; training-batch
+perplexity is ~181-183 for both.
 
-![VQ 4096 progress](docs/figures/cashift_vq4096_progress.png)
+With 4096 codes the codebook stays healthy and the scratch balanced run matches the frozen
+encoder's usage (80% of codes used over val), reaching val FAPE 6.73 Å at step 4k, 5.97 Å at
+11k, **5.79 Å best at 18k** and 5.89 Å at 20k - beating the frozen-encoder 4096 fine-tune
+(6.12 Å). The balancing loss is essential: the unregularised scratch run collapsed by step 400
+to ~30 codes/batch and stayed at ~9.4 Å FAPE. Nevertheless quantization still costs ~3.3 Å
+FAPE relative to the continuous latent at 20k steps (2.59 Å), and doubles the all-atom error:
+the 16-d continuous latent carries more geometric information than one 4096-code index per
+residue, so residual VQ / product quantization (multiple code indices per residue) is the
+natural next test.
 
-![VQ 4096 FAPE train vs val](docs/figures/cashift_vq4096_fape_overlay.png)
+![VQ 4096 scratch balanced progress](docs/figures/cashift_vq4096sb_progress.png)
+
+![VQ 4096 scratch balanced FAPE train vs val](docs/figures/cashift_vq4096sb_fape_overlay.png)
+
+### ESM-embedding encoder with a LoRA decoder
+
+To test replacing the structure encoder with sequence-only ESM-2 features, per-residue
+embeddings (650M model, layer 33) were precomputed for all 6,574 proteins and fed to a scratch
+`ESMTranslator` MLP (1280 -> 512 -> 16, 0.94M params). The decoder was initialised from the
+continuous 6k/60k checkpoint, frozen, and adapted with rank-16 LoRA (alpha 32) on its 52 linear
+layers (0.33M params). After 20k steps:
+
+| metric | value |
+|---|---|
+| val FAPE (Å) | 8.52 (9.14 at step 1k, still slowly improving) |
+| sequence recovery | 0.996 |
+| mean CA-CA bond length | ~1.9 Å (ground truth 3.8 Å) |
+| all-atom RMSD (5 val proteins) | 4.2-21.8 Å |
+
+Sequence embeddings alone recover the coarse trace but remain far behind the structure-encoder
+checkpoint (2.07 Å val FAPE); they also do not fix the compressed CA-bond length. Because a
+per-residue MLP has no sequence context, `rfd4_esm.py` now also provides
+`ESMTransformerTranslator`: input LayerNorm/projection (1280 -> 256), sinusoidal positional
+encoding, 4 pre-LN transformer layers with 4 attention heads (padding-masked), and the same
+zero-initialised latent head (3.50M params). The legacy MLP class is kept for loading old
+checkpoints (`--esm-arch {transformer,mlp}`). A transformer + LoRA run was queued behind the
+balanced VQ4096 run and started 2026-12-24 21:54 UTC; its results will be appended here.
+
+![ESM translator progress](docs/figures/cashift_esmlora_progress.png)
+
+![ESM translator FAPE train vs val](docs/figures/cashift_esmlora_fape_overlay.png)
 
 ## What does not work yet
 

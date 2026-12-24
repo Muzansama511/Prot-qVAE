@@ -6,7 +6,7 @@ with ESM-2 650M (esm2_t33_650M_UR50D, layer 33) and the crop is sliced out, as t
 
 Run:  python -u build_pilot_esm.py [n_proteins] [out_path]     (defaults: all, data/esm.npz)
 Needs fair-esm; downloads the ESM-2 weights (2.5 GB, to the torch hub cache) on first use.
-Runs on MPS if available, else CPU, one chain at a time, longest first.
+Runs on CUDA in fp16 when available, else MPS, else CPU; batches similar-length chains.
 Writes data/esm.npz: emb (R, 1280) float16 and offsets (N + 1,) int64, protein i is
 emb[offsets[i]:offsets[i+1]], same protein and residue order as data/atom14.npz (1.6 GB for all
 6,574 proteins; git-ignored). data.py reads this file when the original is absent.
@@ -39,25 +39,45 @@ def embed(n=None):
     (letters outside the 20 standard ones become X); residues crop_start .. crop_start + length of
     layer 33 are kept. Returns emb (R, 1280) float16 and offsets (n + 1,) int64, taken from
     data/atom14.npz. Asserts the table and atom14.npz list the same proteins. No files written."""
-    import torch, esm
+    import time, torch, esm
     rs = rows(); z = np.load(ATOM14)
     assert [r["id"] for r in rs] == [str(i) for i in z["ids"]], "structures.tsv and atom14.npz disagree"
     rs = rs[:n]; off = z["offsets"][:len(rs) + 1]
-    dev = "mps" if torch.backends.mps.is_available() else "cpu"
+    dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     model, alphabet = esm.pretrained.esm2_t33_650M_UR50D()
-    model = model.to(dev).eval(); conv = alphabet.get_batch_converter()
+    model = model.to(dev).eval()
+    if dev == "cuda":
+        model = model.half()
+    conv = alphabet.get_batch_converter()
     emb = np.zeros((off[-1], 1280), np.float16)
-    order = np.argsort([-len(r["full_sequence"]) for r in rs])
-    with torch.no_grad():
-        for k, i in enumerate(order):
-            seq = "".join(ch if ch in AA else "X" for ch in rs[i]["full_sequence"])
-            _, _, tok = conv([("p", seq)])
-            rep = model(tok.to(dev), repr_layers=[33])["representations"][33][0, 1:-1]
+    seqs = ["".join(ch if ch in AA else "X" for ch in r["full_sequence"]) for r in rs]
+    order = np.argsort([-len(s) for s in seqs])
+    t0 = time.time()
+    k = 0
+    while k < len(order):
+        # Group consecutive same-length-sorted chains until the padded token budget is reached.
+        batch, budget, maxlen = [], 0, 0
+        while k < len(order):
+            i = int(order[k]); L = len(seqs[i])
+            newmax = max(maxlen, L)
+            if batch and (len(batch) >= 16 or newmax * (len(batch) + 1) > 4096):
+                break
+            batch.append(i); maxlen = newmax; k += 1
+        _, _, tok = conv([(str(i), seqs[i]) for i in batch])
+        tok = tok.to(dev)
+        if dev == "cuda":
+            ctx = torch.autocast("cuda", dtype=torch.float16)
+        else:
+            ctx = torch.no_grad()
+        with torch.no_grad(), ctx:
+            rep = model(tok, repr_layers=[33])["representations"][33]
+        for j, i in enumerate(batch):
             s, L = int(rs[i]["crop_start"]), int(rs[i]["length"])
             assert L == off[i + 1] - off[i]
-            emb[off[i]:off[i + 1]] = rep[s:s + L].float().cpu().numpy().astype(np.float16)
-            if (k + 1) % 500 == 0:
-                print(f"embedded {k + 1}/{len(order)}", flush=True)
+            emb[off[i]:off[i + 1]] = rep[j, 1 + s:1 + s + L].float().cpu().numpy().astype(np.float16)
+        if k % 250 < len(batch):
+            el = time.time() - t0
+            print(f"embedded {k}/{len(order)}  {el:.0f}s  eta {el / max(k, 1) * (len(order) - k):.0f}s", flush=True)
     return emb, off
 
 
