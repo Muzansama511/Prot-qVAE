@@ -14,7 +14,7 @@ import torch
 
 import data
 from rfd4_cashift import CAShiftAutoEncoder, ca_shift_losses
-from rfd4_vq import batch_of, load_pretrained_ae
+from rfd4_vq import batch_of, init_codebook, load_pretrained_ae
 
 CKPT = "/home/dshah/.cache/opencode/models/rfd4_proteina_ae-ema.ckpt"
 RFD4_REPO = "/home/dshah/RFD4-Proteina"
@@ -55,6 +55,7 @@ def save_checkpoint(model, args, step, name="cashift.ckpt"):
             "decoder": model.ae.decoder.state_dict(),
             "ca_shift": model.ca_shift_linear.state_dict(),
             "cfg_ae": model.ae.cfg_ae,
+            "codebook": model.codebook.state_dict() if model.codebook is not None else None,
         },
         path,
     )
@@ -89,6 +90,13 @@ def main():
     p.add_argument("--grad-accum", type=int, default=1, help="micro-batches per optimizer step")
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--ca-shift-weight", type=float, default=10.0)
+    p.add_argument("--codes", type=int, default=0, help="number of VQ codes (0 keeps the continuous latent)")
+    p.add_argument("--ema-codebook", action="store_true", help="update the codebook with VQ-VAE-2 EMA instead of gradients")
+    p.add_argument("--codebook-tokens", type=int, default=100000,
+                   help="latent tokens used for the k-means codebook init (lower it for large codebooks)")
+    p.add_argument("--vq-beta", type=float, default=0.25, help="commitment weight for the VQ codebook")
+    p.add_argument("--freeze-encoder", action="store_true", help="freeze the encoder (partially frozen qVAE)")
+    p.add_argument("--init-from", default="", help="load weights from a checkpoint but start the step counter at 0")
     p.add_argument("--local-weight", type=float, default=1.0,
                    help="weight of the residue-frame Huber term (all atoms except CA)")
     p.add_argument("--local-delta", type=float, default=1.0,
@@ -159,11 +167,29 @@ def main():
     else:
         ae, _ = load_pretrained_ae(args.ckpt, store_dir=os.path.join(args.out, "tmp_ae"))
         print("init=pretrained_rfd4_ae")
-    model = CAShiftAutoEncoder(ae).to(dev)
-    trainable = list(model.parameters())
+    model = CAShiftAutoEncoder(ae, n_codes=args.codes, ema_codes=args.ema_codebook).to(dev)
+
+    if args.init_from:
+        ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        model.ae.encoder.load_state_dict(ckpt["encoder"], strict=True)
+        model.ae.decoder.load_state_dict(ckpt["decoder"], strict=True)
+        model.ca_shift_linear.load_state_dict(ckpt["ca_shift"], strict=True)
+        print(f"weights initialised from {args.init_from} (step counter starts at 0)")
+    if args.freeze_encoder:
+        for p in model.ae.encoder.parameters():
+            p.requires_grad_(False)
+        print("encoder frozen")
+    if model.codebook is not None:
+        n = init_codebook(model, d, train_idx, dev, max_tokens=args.codebook_tokens, iters=10)
+        print(f"codebook: k={args.codes}, k-means initialised on {n} latent tokens")
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
     nparams = sum(p.numel() for p in trainable)
+    parts = ([] if args.freeze_encoder else ["encoder"]) + ["decoder", "ca_shift_head"]
+    if args.codes and not args.ema_codebook:
+        parts.append("codebook")
     print(f"params trainable={nparams/1e6:.2f}M ({nparams:,}) "
-          f"(encoder + decoder + ca_shift_head, no VQ; CA-shift weight={args.ca_shift_weight})")
+          f"({' + '.join(parts)}; CA-shift weight={args.ca_shift_weight})")
     cfg_ae = model.ae.cfg_ae
     enc_cfg, dec_cfg = cfg_ae.nn_ae.encoder, cfg_ae.nn_ae.decoder
     print(f"arch: latent_z_dim={cfg_ae.nn_ae.latent_z_dim} enc(nlayers={enc_cfg.nlayers} token_dim={enc_cfg.token_dim} nheads={enc_cfg.nheads} pair_repr_dim={enc_cfg.pair_repr_dim}) "
@@ -175,6 +201,8 @@ def main():
         model.ae.encoder.load_state_dict(ckpt["encoder"], strict=True)
         model.ae.decoder.load_state_dict(ckpt["decoder"], strict=True)
         model.ca_shift_linear.load_state_dict(ckpt["ca_shift"], strict=True)
+        if model.codebook is not None and ckpt.get("codebook"):
+            model.codebook.load_state_dict(ckpt["codebook"], strict=True)
         start_step = int(ckpt["step"])
         print(f"resumed {args.resume} at step {start_step}")
 
@@ -198,7 +226,7 @@ def main():
             loss, part = ca_shift_losses(
                 model, batch, ca_shift_weight=args.ca_shift_weight,
                 local_weight=args.local_weight, local_delta=args.local_delta,
-                deterministic=True
+                vq_beta=args.vq_beta, deterministic=True
             )
             (loss / args.grad_accum).backward()
             for key, value in part.items():

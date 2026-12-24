@@ -11,18 +11,24 @@ import torch
 
 from rfproteina.model_masks import compute_ae_supervision_mask
 from rfproteina.partial_autoencoder.autoencoder import blended_token_weights
-from rfd4_vq import batch_of, load_pretrained_ae  # noqa: F401  (batch_of re-exported)
+from rfd4_vq import VQCodebook, batch_of, load_pretrained_ae  # noqa: F401  (batch_of re-exported)
 
 
 class CAShiftAutoEncoder(torch.nn.Module):
-    """RFD4 AE wrapper that trains a masked-CA, CA-shift decoder."""
+    """RFD4 AE wrapper that trains a masked-CA, CA-shift decoder.
 
-    def __init__(self, ae):
+    With n_codes > 0 the frozen-latent is quantised through a VQCodebook (Foldseek/3Di style,
+    k-means initialised) before the decoder, turning the model into a partially frozen qVAE.
+    """
+
+    def __init__(self, ae, n_codes=0, ema_codes=False):
         super().__init__()
         self.ae = ae
         dim = ae.decoder.token_dim
         self.ca_shift_linear = torch.nn.Linear(dim, 3, bias=False)
         torch.nn.init.zeros_(self.ca_shift_linear.weight)  # start with zero CA drift
+        self.codebook = VQCodebook(dim=ae.latent_dim, k=n_codes, ema=ema_codes) if n_codes else None
+        self.last_codes = None
         self.decoder_seqs = None
         self.hook = self.ae.decoder.struct_linear.register_forward_hook(self._capture_seqs)
 
@@ -43,6 +49,9 @@ class CAShiftAutoEncoder(torch.nn.Module):
         """Encode, mask decoder CA inputs, decode CA shifts, reconstruct all atoms."""
         enc = self.ae.encoder(batch)
         z = enc["mean"] if deterministic else enc["z_latent"]
+        self.last_codes = None
+        if self.codebook is not None:
+            z, self.last_codes = self.codebook(z)  # nearest-centroid, straight-through
 
         true_ca = batch["coords_nm"][:, :, 1, :]
         true_ca = true_ca - true_ca[:, :1, :]  # r_0 at origin
@@ -136,7 +145,7 @@ def local_huber(pred_nm, true_nm, atom_mask, residue_mask, delta_ang=1.0, eps=1e
 
 
 def ca_shift_losses(model, batch, ca_shift_weight=10.0, local_weight=1.0, local_delta=1.0,
-                    atom_permutation=False, deterministic=False):
+                    vq_beta=0.25, atom_permutation=False, deterministic=False):
     """RFD4 decoder losses on the rebuilt CA trace, the upweighted CA-shift loss and a local Huber.
 
     The local Huber (delta in Angstrom) is computed on every present atom expressed in its
@@ -206,6 +215,20 @@ def ca_shift_losses(model, batch, ca_shift_weight=10.0, local_weight=1.0, local_
              + losses["fape_ang"].mean() + ca_shift_weight * shift_loss
              + local_weight * loc_loss)
 
+    # VQ commitment (VQ-VAE-2): pull the encoder latents toward their assigned centroids.
+    vq_extra = {}
+    if model.codebook is not None:
+        codes = model.last_codes
+        q_hard = model.codebook.centroids[codes]
+        commit = (enc["mean"] - q_hard.detach()).square().mean(-1)
+        commit = (commit * mask).sum() / mask.sum().clamp(min=1)
+        total = total + vq_beta * commit
+        if model.training and model.codebook.ema:
+            model.codebook.ema_update(enc["mean"], codes, mask)
+        used, perplexity = model.codebook.usage(codes, mask)
+        vq_extra = {"commit": float(commit.detach()), "codes_used": used,
+                    "code_perplexity": float(perplexity)}
+
     metrics = {
         "loss": float(total.detach()),
         "kl_w": float(losses["kl_w"].mean().detach()),
@@ -217,5 +240,6 @@ def ca_shift_losses(model, batch, ca_shift_weight=10.0, local_weight=1.0, local_
         "atom_presence_bce": float(losses["atom_presence_bce"].mean().detach()),
         "rmsd_ang": float(losses["rmsd_no_align_a37_ang"].mean().detach()),
         "seq_rec": float(losses["seq_rec_rate"].mean().detach()),
+        **vq_extra,
     }
     return total, metrics

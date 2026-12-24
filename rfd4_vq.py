@@ -106,14 +106,19 @@ def batch_of(d, idx, dev="cpu"):
 class VQCodebook(torch.nn.Module):
     """Nearest-centroid latent quantiser with straight-through gradient.
 
-    Args: dim latent width; k number of centroids.
+    Args: dim latent width; k number of centroids; ema use VQ-VAE-2 EMA centroid updates
+    (centroids then stop receiving gradients); decay EMA decay rate.
     forward(z) returns (quantised z with straight-through gradient, code indices).
     """
 
-    def __init__(self, dim=32, k=512):
+    def __init__(self, dim=32, k=512, ema=False, decay=0.99):
         super().__init__()
         self.k, self.dim = k, dim
-        self.centroids = torch.nn.Parameter(torch.empty(k, dim))
+        self.ema, self.decay = ema, decay
+        self.centroids = torch.nn.Parameter(torch.empty(k, dim), requires_grad=not ema)
+        if ema:
+            self.register_buffer("cluster_size", torch.ones(k))
+            self.register_buffer("ema_sum", torch.zeros(k, dim))
 
     @torch.no_grad()
     def kmeans_init(self, z, iters=10):
@@ -143,6 +148,9 @@ class VQCodebook(torch.nn.Module):
                 new[empty] = z[torch.randperm(n, device=z.device)[: int(empty.sum())]]
             cent = new
         self.centroids.data.copy_(cent)
+        if self.ema:
+            self.cluster_size.fill_(1.0)
+            self.ema_sum.copy_(cent)
 
     def forward(self, z):
         """Quantise z (b, n, dim); return straight-through codes and their indices (b, n).
@@ -166,6 +174,26 @@ class VQCodebook(torch.nn.Module):
         counts = torch.bincount(idx[mask].flatten(), minlength=self.k).float()
         p = counts / counts.sum().clamp(min=1)
         return int((counts > 0).sum()), float(torch.exp(-(p[p > 0] * p[p > 0].log()).sum()))
+
+    @torch.no_grad()
+    def ema_update(self, z, idx, mask, eps=1e-5):
+        """VQ-VAE-2 EMA centroid update over the masked tokens of one batch.
+
+        Args:
+            z: [b, n, dim] encoder means; idx: [b, n] code indices; mask: [b, n] supervised tokens.
+        Moves each centroid toward the mean of the latents assigned to it, with Laplace
+        smoothing so unused codes decay instead of blowing up.
+        """
+        z = z.detach().reshape(-1, self.dim)[mask.reshape(-1)]
+        idx = idx.reshape(-1)[mask.reshape(-1)]
+        onehot = torch.nn.functional.one_hot(idx, self.k).to(z.dtype)
+        counts = onehot.sum(0)
+        sums = onehot.T @ z
+        self.cluster_size.mul_(self.decay).add_(counts, alpha=1 - self.decay)
+        self.ema_sum.mul_(self.decay).add_(sums, alpha=1 - self.decay)
+        total = self.cluster_size.sum()
+        size = (self.cluster_size + eps) / (total + self.k * eps) * total
+        self.centroids.data.copy_(self.ema_sum / size[:, None])
 
 
 def load_pretrained_ae(ckpt_path, store_dir="/tmp/opencode/rfd4_vq_ae"):
