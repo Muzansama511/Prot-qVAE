@@ -103,6 +103,31 @@ type per cell is pure speckle, so the type structure is strongly non-linear and 
 
 ![latent PCA](docs/figures/rfd4_cashift_latent_pca.png)
 
+### Quantized latent (VQ) experiments
+
+To test whether the 16-d continuous latent can be replaced by a discrete codebook, we froze the
+encoder of the 6k/60k checkpoint and fine-tuned only the decoder and CA-shift head for 20k steps
+from it. The codebook uses k-means++ initialisation, straight-through gradients, commitment
+weight 0.25 and VQ-VAE-2 EMA centroid updates (`--codes`, `--ema-codebook`). All variants stay
+far behind the continuous latent on the same 99-protein val split:
+
+| latent | val codes used | perplexity | seq rec | all-atom RMSD (Å) | val FAPE (Å) |
+|---|---|---|---|---|---|
+| continuous 16-d (60k checkpoint) | - | - | 0.989 | 0.7-2.1 | **2.07** |
+| VQ 64 (frozen encoder) | 64/64 | 42 | 0.46 | - | 8.56 |
+| VQ 512 + EMA | 512/512 | 227 | 0.91 | - | 7.83 |
+| VQ 4096 + EMA | 3246/4096 (79%) | 819 | 0.984 | 2.1-3.2 | 6.12 |
+
+More codes help monotonically, and 4096 codes keep the codebook healthy (commitment 0.25, no
+scale drift once the encoder is frozen), but even then quantization costs ~4 Å FAPE and doubles
+the all-atom error. The 20k fine-tune on VQ 4096 bottoms out around step 18k (6.10 Å). The
+practical bottleneck is that the 16-d continuous latent is too information-dense for a few
+codes; residual VQ (multiple code indices per residue) is the natural next test.
+
+![VQ 4096 progress](docs/figures/cashift_vq4096_progress.png)
+
+![VQ 4096 FAPE train vs val](docs/figures/cashift_vq4096_fape_overlay.png)
+
 ## What does not work yet
 
 - **CA-CA bonds are still slightly short** (mean ratio 0.93-0.98 on some proteins): the L2 shift
