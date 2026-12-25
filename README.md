@@ -145,27 +145,33 @@ To test replacing the structure encoder with sequence-only ESM-2 features, per-r
 embeddings (650M model, layer 33) were precomputed for all 6,574 proteins and fed to a scratch
 `ESMTranslator` MLP (1280 -> 512 -> 16, 0.94M params). The decoder was initialised from the
 continuous 6k/60k checkpoint, frozen, and adapted with rank-16 LoRA (alpha 32) on its 52 linear
-layers (0.33M params). After 20k steps:
+layers (0.33M params). A second run replaced the MLP with `ESMTransformerTranslator` (4 pre-LN
+layers, 4 heads, hidden 256, 3.50M params; 3.83M trainable with LoRA) to give residues sequence
+context. Both ran 20k steps:
 
-| metric | value |
-|---|---|
-| val FAPE (Å) | 8.52 (9.14 at step 1k, still slowly improving) |
-| sequence recovery | 0.996 |
-| mean CA-CA bond length | ~1.9 Å (ground truth 3.8 Å) |
-| all-atom RMSD (5 val proteins) | 4.2-21.8 Å |
+| translator | val FAPE (Å) | seq rec | CA-CA bond ratio | all-atom RMSD (5 val) |
+|---|---|---|---|---|
+| MLP | 8.52 (9.14 at 1k) | 0.996 | 0.48-0.58 (~1.9 Å) | 4.2-21.8 Å |
+| transformer | **7.94** (9.11 at 1k) | 0.993 | 0.59-0.76 (~2.3-2.9 Å) | **3.2-12.7 Å** |
 
-Sequence embeddings alone recover the coarse trace but remain far behind the structure-encoder
-checkpoint (2.07 Å val FAPE); they also do not fix the compressed CA-bond length. Because a
-per-residue MLP has no sequence context, `rfd4_esm.py` now also provides
-`ESMTransformerTranslator`: input LayerNorm/projection (1280 -> 256), sinusoidal positional
-encoding, 4 pre-LN transformer layers with 4 attention heads (padding-masked), and the same
-zero-initialised latent head (3.50M params). The legacy MLP class is kept for loading old
-checkpoints (`--esm-arch {transformer,mlp}`). A transformer + LoRA run was queued behind the
-balanced VQ4096 run and started 2026-12-24 21:54 UTC; its results will be appended here.
+Sequence context helps across the board: val FAPE falls by 0.58 Å, the best protein drops from
+21.8 to 12.7 Å all-atom RMSD, and CA bonds recover from ~1.9 to ~2.6 Å (truth 3.8 Å). The
+transformer curve is still falling monotonically at 20k (7.96 at 19k, 7.94 at 20k), so it is
+not converged, but sequence embeddings still remain far behind the structure-encoder checkpoint
+(2.07 Å val FAPE) and leave CA bonds compressed. The legacy MLP class is kept for loading old
+checkpoints (`--esm-arch {transformer,mlp}`). Full details in `runs/README.md`.
 
-![ESM translator progress](docs/figures/cashift_esmlora_progress.png)
+MLP translator:
 
-![ESM translator FAPE train vs val](docs/figures/cashift_esmlora_fape_overlay.png)
+![ESM MLP translator progress](docs/figures/cashift_esmlora_progress.png)
+
+![ESM MLP translator FAPE train vs val](docs/figures/cashift_esmlora_fape_overlay.png)
+
+Transformer translator:
+
+![ESM transformer translator progress](docs/figures/cashift_esmloratf_progress.png)
+
+![ESM transformer translator FAPE train vs val](docs/figures/cashift_esmloratf_fape_overlay.png)
 
 ## What does not work yet
 
